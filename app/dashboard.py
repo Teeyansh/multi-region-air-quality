@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -12,13 +12,17 @@ import streamlit as st
 from dotenv import load_dotenv
 from sqlalchemy import text
 
-# Ensure src/ modules can be imported cleanly when adding/refreshing a watchlist city
+# Ensure src/ modules can be imported cleanly without colliding with the root db/ SQL folder
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from db import engine  # noqa: E402
+_db_spec = importlib.util.spec_from_file_location("src_db", SRC_DIR / "db.py")
+assert _db_spec is not None and _db_spec.loader is not None
+_src_db = importlib.util.module_from_spec(_db_spec)
+_db_spec.loader.exec_module(_src_db)
+engine = _src_db.engine
 
 fetch_openaq_fn = importlib.import_module("01_fetch_openaq").fetch_and_store_openaq
 fetch_weather_fn = importlib.import_module("02_fetch_weather").fetch_and_store_weather
@@ -33,9 +37,19 @@ st.set_page_config(
     layout="wide",
 )
 
-conn = st.connection("postgresql", type="sql")
 
-OPENAQ_API_KEY = st.secrets.get("OPENAQ_API_KEY") or os.getenv("OPENAQ_API_KEY")
+def get_secret_or_env(key: str) -> str | None:
+    """Read from .env / environment first, with an optional fallback to st.secrets for cloud hosting."""
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        return st.secrets.get(key)
+    except Exception:
+        return None
+
+
+OPENAQ_API_KEY = get_secret_or_env("OPENAQ_API_KEY")
 OPENAQ_BASE_URL = "https://api.openaq.org/v3"
 
 CPCB_BREAKPOINTS: dict[str, list[tuple[float, float, int, int]]] = {
@@ -46,6 +60,18 @@ CPCB_BREAKPOINTS: dict[str, list[tuple[float, float, int, int]]] = {
     "co": [(0.0, 1.0, 0, 50), (1.0, 2.0, 51, 100), (2.0, 10.0, 101, 200), (10.0, 17.0, 201, 300), (17.0, 34.0, 301, 400), (34.0, 100.0, 401, 500)],
     "o3": [(0, 50, 0, 50), (50, 100, 51, 100), (100, 168, 101, 200), (168, 208, 201, 300), (208, 748, 301, 400), (748, 1500, 401, 500)],
 }
+
+
+@st.cache_data(ttl=60)
+def run_query_1m(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
+    with engine.connect() as db_conn:
+        return pd.read_sql(text(sql), db_conn, params=params)
+
+
+@st.cache_data(ttl=300)
+def run_query_5m(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
+    with engine.connect() as db_conn:
+        return pd.read_sql(text(sql), db_conn, params=params)
 
 
 def aqi_category(aqi: float | int | None) -> str:
@@ -241,7 +267,7 @@ def lookup_city_one_off(city_name: str, india_only: bool = True) -> tuple[dict[s
             {
                 "Station": loc.get("name"),
                 "Last Updated (UTC)": last_dt.strftime("%Y-%m-%d %H:%M"),
-                "CPCB AQI": aqi,
+                "Instantaneous AQI": aqi,
                 "Category": aqi_category(aqi),
                 "PM2.5 (µg/m³)": vals["pm25"],
                 "PM10 (µg/m³)": vals["pm10"],
@@ -251,18 +277,17 @@ def lookup_city_one_off(city_name: str, india_only: bool = True) -> tuple[dict[s
 
     out_df = pd.DataFrame(rows)
     if not out_df.empty:
-        out_df = out_df.sort_values(by="CPCB AQI", ascending=False, na_position="last")
+        out_df = out_df.sort_values(by="Instantaneous AQI", ascending=False, na_position="last")
     return city_info, out_df
 
 
 # --- Load Watchlist Regions ---
-regions_df = conn.query(
+regions_df = run_query_1m(
     """
     SELECT region_id, region_name, query_mode, bbox, center_lat, center_lon, radius_m, is_active
     FROM monitored_regions
     ORDER BY region_id ASC;
-    """,
-    ttl="1m",
+    """
 )
 
 # ==============================================================================
@@ -330,7 +355,7 @@ with col_refresh:
         st.rerun()
 
 # --- Load Latest Station Forecasts & Fires ---
-latest_df = conn.query(
+latest_df = run_query_5m(
     """
     SELECT DISTINCT ON (s.station_id)
         s.station_id,
@@ -354,21 +379,19 @@ latest_df = conn.query(
     JOIN forecasts_and_hotspots f ON s.station_id = f.station_id
     WHERE s.is_active = TRUE
     ORDER BY s.station_id, f.run_at DESC;
-    """,
-    ttl="5m",
+    """
 )
 
-fires_df = conn.query(
+fires_df = run_query_5m(
     """
     SELECT detected_at, latitude, longitude, frp, confidence, satellite
     FROM fire_detections
     WHERE detected_at >= NOW() - INTERVAL '24 hours'
     ORDER BY frp DESC NULLS LAST;
-    """,
-    ttl="5m",
+    """
 )
 
-health_df = conn.query(
+health_df = run_query_1m(
     """
     SELECT DISTINCT ON (source)
         source,
@@ -378,8 +401,7 @@ health_df = conn.query(
         finished_at
     FROM pipeline_runs
     ORDER BY source, finished_at DESC;
-    """,
-    ttl="1m",
+    """
 )
 
 # Filter stations to selected region
@@ -418,7 +440,7 @@ with tab1:
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(
-            "Peak Station AQI",
+            "Peak Instantaneous AQI",
             f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})",
             f"{worst_row['station_name']} ({worst_row['region_name']})",
             delta_color="inverse",
@@ -426,10 +448,10 @@ with tab1:
         m2.metric(
             "Active Hotspots",
             f"{hotspot_count} / {len(view_df)} stations",
-            "Per-Region Top Cluster or AQI ≥ 300",
+            "Per-Region Top Cluster (AQI ≥ 150) or ≥ 300",
         )
         m3.metric(
-            "Mean AQI → 24h Forecast",
+            "Mean Inst. AQI → 24h Forecast",
             f"{avg_curr_aqi} → {avg_pred_aqi}",
             f"{avg_pred_aqi - avg_curr_aqi:+d} AQI pts",
             delta_color="inverse",
@@ -438,6 +460,10 @@ with tab1:
             "Regional Fires (Last 24h)",
             f"{len(fires_df)} detections",
             "VIIRS 375m Upwind Zones",
+        )
+        st.caption(
+            "Note: Instantaneous AQI reflects the maximum CPCB sub-index from the latest hourly readings "
+            "(official CPCB daily bulletins use 24-hour/8-hour rolling averages)."
         )
 
         st.subheader(f"Spatial Hotspot & Upwind Fire Map — {selected_region}")
@@ -496,7 +522,7 @@ with tab1:
                 layers=layers,
                 initial_view_state=view_state,
                 tooltip={
-                    "text": "{station_name}\nAQI / FRP: {current_aqi}\nSource: {estimated_source_dir}"
+                    "text": "{station_name}\nInst. AQI / FRP: {current_aqi}\nSource: {estimated_source_dir}"
                 },
             )
         )
@@ -509,7 +535,7 @@ with tab1:
             "region_name": "Region",
             "station_name": "Station",
             "current_pm25": "PM2.5 (µg/m³)",
-            "current_aqi": "Current AQI",
+            "current_aqi": "Instantaneous AQI",
             "Category": "Category",
             "predicted_aqi_24h": "24h Forecast AQI",
             "24h Change": "24h Delta",
@@ -533,7 +559,7 @@ with tab2:
         selected_name = st.selectbox("Select a Monitoring Station", station_names)
         selected_id = view_df.loc[view_df["station_name"] == selected_name, "station_id"].iloc[0]
 
-        aq_hist = conn.query(
+        aq_hist = run_query_5m(
             """
             SELECT recorded_at, pm25, pm10, no2, cpcb_aqi
             FROM air_quality_readings
@@ -541,10 +567,9 @@ with tab2:
             ORDER BY recorded_at ASC;
             """,
             params={"sid": selected_id},
-            ttl="5m",
         )
 
-        weather_hist = conn.query(
+        weather_hist = run_query_5m(
             """
             SELECT recorded_at, temp_c, wind_speed_ms, wind_direction_deg, boundary_layer_height_m
             FROM weather_observations
@@ -554,7 +579,6 @@ with tab2:
             ORDER BY recorded_at ASC;
             """,
             params={"sid": selected_id},
-            ttl="5m",
         )
 
         c1, c2 = st.columns(2)
