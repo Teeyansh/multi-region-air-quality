@@ -5,18 +5,17 @@ env/
 .idea/
 .vscode/
 
-# Secrets
+# Secrets & Local Credentials
 .env
+.streamlit/secrets.toml
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
 
-# Large raw + intermediate data (re-create it with the pipeline in src/)
-data/*
-!data/.gitkeep
-*.nc
+# Legacy local data folder
+data/
 
 # OS
 .DS_Store

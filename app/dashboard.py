@@ -1,125 +1,634 @@
-"""Delhi-NCR air pollution dashboard.
-
-Run locally:  streamlit run app/dashboard.py
-It only reads the small precomputed files in results/, so it also runs on Streamlit
-Community Cloud straight from the repository.
-"""
+import importlib
+import os
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
-import folium
 import pandas as pd
-import plotly.express as px
+import pydeck as pdk
+import requests
 import streamlit as st
-from streamlit_folium import st_folium
+from dotenv import load_dotenv
+from sqlalchemy import text
 
-RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
+# Ensure src/ modules can be imported cleanly when adding/refreshing a watchlist city
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-# one colour per cluster id (cycles); must be valid CSS colours
-COLORS = ["red", "orange", "purple", "darkred", "blue", "green",
-          "cadetblue", "darkgreen", "indigo", "black", "gray"]
+from db import engine  # noqa: E402
 
-st.set_page_config(page_title="Delhi-NCR Air Pollution Dashboard", layout="wide")
+fetch_openaq_fn = importlib.import_module("01_fetch_openaq").fetch_and_store_openaq
+fetch_weather_fn = importlib.import_module("02_fetch_weather").fetch_and_store_weather
+fetch_firms_fn = importlib.import_module("03_fetch_firms").fetch_and_store_firms
+run_analysis_fn = importlib.import_module("04_run_analysis").run_spatial_and_forecast_analysis
+
+load_dotenv()
+
+st.set_page_config(
+    page_title="Multi-Region Live Air Quality & Hotspot Intelligence",
+    page_icon="🌫️",
+    layout="wide",
+)
+
+conn = st.connection("postgresql", type="sql")
+
+OPENAQ_API_KEY = st.secrets.get("OPENAQ_API_KEY") or os.getenv("OPENAQ_API_KEY")
+OPENAQ_BASE_URL = "https://api.openaq.org/v3"
+
+CPCB_BREAKPOINTS: dict[str, list[tuple[float, float, int, int]]] = {
+    "pm25": [(0, 30, 0, 50), (30, 60, 51, 100), (60, 90, 101, 200), (90, 120, 201, 300), (120, 250, 301, 400), (250, 500, 401, 500)],
+    "pm10": [(0, 50, 0, 50), (50, 100, 51, 100), (100, 250, 101, 200), (250, 350, 201, 300), (350, 430, 301, 400), (430, 1000, 401, 500)],
+    "no2": [(0, 40, 0, 50), (40, 80, 51, 100), (80, 180, 101, 200), (180, 280, 201, 300), (280, 400, 301, 400), (400, 1000, 401, 500)],
+    "so2": [(0, 40, 0, 50), (40, 80, 51, 100), (80, 380, 101, 200), (380, 800, 201, 300), (800, 1600, 301, 400), (1600, 3000, 401, 500)],
+    "co": [(0.0, 1.0, 0, 50), (1.0, 2.0, 51, 100), (2.0, 10.0, 101, 200), (10.0, 17.0, 201, 300), (17.0, 34.0, 301, 400), (34.0, 100.0, 401, 500)],
+    "o3": [(0, 50, 0, 50), (50, 100, 51, 100), (100, 168, 101, 200), (168, 208, 201, 300), (208, 748, 301, 400), (748, 1500, 401, 500)],
+}
 
 
-@st.cache_data
-def load_data():
-    daily_hotspots = pd.read_csv(RESULTS_DIR / "daily_hotspots_august.csv")
-    daily_hotspots["date"] = pd.to_datetime(daily_hotspots["date"]).dt.date
+def aqi_category(aqi: float | int | None) -> str:
+    if aqi is None or pd.isna(aqi):
+        return "Unknown"
+    val = int(aqi)
+    if val <= 50:
+        return "Good"
+    if val <= 100:
+        return "Satisfactory"
+    if val <= 200:
+        return "Moderate"
+    if val <= 300:
+        return "Poor"
+    if val <= 400:
+        return "Very Poor"
+    return "Severe"
 
-    predictions = pd.read_csv(RESULTS_DIR / "pm25_predictions.csv")
-    predictions["datetime_utc"] = pd.to_datetime(predictions["datetime_utc"])
-    return daily_hotspots, predictions
+
+def compute_sub_index(pollutant: str, val: float | None) -> int | None:
+    if val is None or val < 0:
+        return None
+    for bp_lo, bp_hi, i_lo, i_hi in CPCB_BREAKPOINTS.get(pollutant, []):
+        if bp_lo <= val <= bp_hi:
+            return round(i_lo + ((i_hi - i_lo) / (bp_hi - bp_lo)) * (val - bp_lo))
+    return 500
 
 
-daily_hotspots, predictions = load_data()
+def geocode_city(city_name: str, india_only: bool = True) -> dict[str, Any] | None:
+    geo_resp = requests.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": city_name, "count": 5, "language": "en", "format": "json"},
+        timeout=15,
+    )
+    geo_resp.raise_for_status()
+    results = geo_resp.json().get("results") or []
+    if india_only:
+        results = [r for r in results if r.get("country_code") == "IN"]
+    return results[0] if results else None
 
-st.title("Delhi-NCR Air Pollution Hotspot Dashboard")
-st.markdown("Hotspot detection, source direction estimation, and PM2.5 forecasting for August 2026")
 
-# ------------------------------------------------------------ sidebar controls
-st.sidebar.header("Controls")
+def add_city_to_watchlist(city_name: str, india_only: bool = True) -> tuple[bool, str]:
+    """Geocode a city, insert into monitored_regions, and ingest its initial live data."""
+    place = geocode_city(city_name, india_only=india_only)
+    if not place:
+        scope = "in India" if india_only else "globally"
+        return False, f"Could not find '{city_name}' {scope}."
 
-available_dates = sorted(daily_hotspots["date"].unique())
-selected_date = st.sidebar.select_slider("Select date", options=available_dates, value=available_dates[0])
+    display_name = place["name"]
+    lat = float(place["latitude"])
+    lon = float(place["longitude"])
+    approx_bbox = f"{lon - 0.23:.2f},{lat - 0.23:.2f},{lon + 0.23:.2f},{lat + 0.23:.2f}"
 
-pollutant_options = {"Composite Index": "avg_pollution_index", "PM2.5": "avg_pm25"}
-selected_label = st.sidebar.selectbox("Hotspot definition", list(pollutant_options.keys()))
-selected_col = pollutant_options[selected_label]
+    with engine.begin() as db_conn:
+        row = db_conn.execute(
+            text("""
+                INSERT INTO monitored_regions (
+                    region_name, query_mode, bbox, center_lat, center_lon, radius_m, is_active
+                )
+                VALUES (:name, 'radius', :bbox, :lat, :lon, 25000, TRUE)
+                ON CONFLICT (region_name) DO UPDATE SET
+                    bbox = EXCLUDED.bbox,
+                    center_lat = EXCLUDED.center_lat,
+                    center_lon = EXCLUDED.center_lon,
+                    is_active = TRUE
+                RETURNING region_id;
+            """),
+            {"name": display_name, "bbox": approx_bbox, "lat": lat, "lon": lon},
+        ).fetchone()
+        new_region_id = int(row[0])
 
-# ------------------------------------------------------ data for selected day
-day_data = daily_hotspots[daily_hotspots["date"] == selected_date].copy()
+    # Run immediate ingestion + analysis for the newly added region
+    readings_saved = fetch_openaq_fn(region_id=new_region_id)
+    if readings_saved == 0:
+        return (
+            True,
+            f"Added '{display_name}' to watchlist, but OpenAQ v3 has 0 active monitors within 25 km right now.",
+        )
 
-if selected_col == "avg_pm25":
-    day_data["is_hotspot_display"] = day_data["avg_pm25"] > day_data["avg_pm25"].mean()
+    fetch_weather_fn()
+    fetch_firms_fn()
+    run_analysis_fn()
+    return True, f"Added '{display_name}' and ingested {readings_saved} live station reading(s)!"
+
+
+def toggle_region_active(region_id: int, new_state: bool) -> None:
+    with engine.begin() as db_conn:
+        db_conn.execute(
+            text("UPDATE monitored_regions SET is_active = :state WHERE region_id = :rid;"),
+            {"state": new_state, "rid": region_id},
+        )
+
+
+def delete_region(region_id: int) -> None:
+    with engine.begin() as db_conn:
+        db_conn.execute(
+            text("DELETE FROM forecasts_and_hotspots WHERE station_id IN (SELECT station_id FROM stations WHERE region_id = :rid);"),
+            {"rid": region_id},
+        )
+        db_conn.execute(
+            text("DELETE FROM air_quality_readings WHERE station_id IN (SELECT station_id FROM stations WHERE region_id = :rid);"),
+            {"rid": region_id},
+        )
+        db_conn.execute(
+            text("DELETE FROM weather_observations WHERE station_id IN (SELECT station_id FROM stations WHERE region_id = :rid);"),
+            {"rid": region_id},
+        )
+        db_conn.execute(
+            text("DELETE FROM stations WHERE region_id = :rid;"),
+            {"rid": region_id},
+        )
+        db_conn.execute(
+            text("DELETE FROM monitored_regions WHERE region_id = :rid;"),
+            {"rid": region_id},
+        )
+
+
+@st.cache_data(ttl=300)
+def lookup_city_one_off(city_name: str, india_only: bool = True) -> tuple[dict[str, Any] | None, pd.DataFrame]:
+    """Quick one-off lookup for any city without saving it to the hourly watchlist."""
+    city_info = geocode_city(city_name, india_only=india_only)
+    if not city_info:
+        return None, pd.DataFrame()
+
+    lat, lon = float(city_info["latitude"]), float(city_info["longitude"])
+
+    w_resp = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m",
+            "wind_speed_unit": "ms",
+        },
+        timeout=15,
+    )
+    w_resp.raise_for_status()
+    city_info["weather"] = w_resp.json().get("current") or {}
+
+    if not OPENAQ_API_KEY:
+        return city_info, pd.DataFrame()
+
+    headers = {"X-API-Key": OPENAQ_API_KEY}
+    loc_resp = requests.get(
+        f"{OPENAQ_BASE_URL}/locations",
+        headers=headers,
+        params={"coordinates": f"{lat:.4f},{lon:.4f}", "radius": 25000, "limit": 15},
+        timeout=20,
+    )
+    loc_resp.raise_for_status()
+    locations = loc_resp.json().get("results") or []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    rows: list[dict[str, Any]] = []
+
+    for loc in locations[:8]:
+        dt_last = (loc.get("datetimeLast") or {}).get("utc")
+        if not dt_last:
+            continue
+        last_dt = datetime.fromisoformat(dt_last.replace("Z", "+00:00"))
+        if last_dt < cutoff:
+            continue
+
+        sensor_map = {}
+        for s in loc.get("sensors", []):
+            p = (s.get("parameter") or {}).get("name", "").lower()
+            u = (s.get("parameter") or {}).get("units", "").lower()
+            if p in CPCB_BREAKPOINTS:
+                sensor_map[int(s["id"])] = (p, u)
+
+        latest_resp = requests.get(
+            f"{OPENAQ_BASE_URL}/locations/{loc['id']}/latest",
+            headers=headers,
+            timeout=15,
+        )
+        if latest_resp.status_code != 200:
+            continue
+
+        vals: dict[str, float | None] = {"pm25": None, "pm10": None, "no2": None, "so2": None, "co": None, "o3": None}
+        for item in latest_resp.json().get("results") or []:
+            sid = int(item.get("sensorsId", -1))
+            val = item.get("value")
+            if sid in sensor_map and val is not None and val >= 0:
+                p_name, units = sensor_map[sid]
+                v_float = float(val)
+                if p_name == "co" and ("µg" in units or "ug" in units):
+                    v_float = round(v_float / 1000.0, 3)
+                vals[p_name] = v_float
+
+        sub_scores = [idx for p, v in vals.items() if (idx := compute_sub_index(p, v)) is not None]
+        aqi = max(sub_scores) if sub_scores else None
+        rows.append(
+            {
+                "Station": loc.get("name"),
+                "Last Updated (UTC)": last_dt.strftime("%Y-%m-%d %H:%M"),
+                "CPCB AQI": aqi,
+                "Category": aqi_category(aqi),
+                "PM2.5 (µg/m³)": vals["pm25"],
+                "PM10 (µg/m³)": vals["pm10"],
+                "NO₂ (µg/m³)": vals["no2"],
+            }
+        )
+
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        out_df = out_df.sort_values(by="CPCB AQI", ascending=False, na_position="last")
+    return city_info, out_df
+
+
+# --- Load Watchlist Regions ---
+regions_df = conn.query(
+    """
+    SELECT region_id, region_name, query_mode, bbox, center_lat, center_lon, radius_m, is_active
+    FROM monitored_regions
+    ORDER BY region_id ASC;
+    """,
+    ttl="1m",
+)
+
+# ==============================================================================
+# SIDEBAR: Multi-Region Watchlist Manager
+# ==============================================================================
+with st.sidebar:
+    st.header("Monitored Watchlist")
+    st.caption("Cities here are tracked automatically every hour by `scheduler.py`.")
+
+    with st.form("add_city_form", clear_on_submit=True):
+        new_city = st.text_input("Add city to watchlist", placeholder="e.g., Mumbai, Bengaluru, Jaipur")
+        india_scope = st.checkbox("Restrict search to India", value=True)
+        add_submitted = st.form_submit_button("Add & Fetch Live Data", use_container_width=True)
+
+    if add_submitted and new_city.strip():
+        with st.spinner(f"Adding {new_city.strip()} & pulling live API data..."):
+            try:
+                ok, msg = add_city_to_watchlist(new_city.strip(), india_only=india_scope)
+                st.cache_data.clear()
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+            except Exception as exc:
+                st.error(f"Failed to add city: {exc}")
+
+    st.divider()
+    st.subheader("Active & Paused Regions")
+    if regions_df.empty:
+        st.info("No regions in watchlist.")
+    else:
+        for reg in regions_df.itertuples(index=False):
+            c_name, c_toggle, c_del = st.columns([3, 1.3, 1])
+            status_badge = "🟢" if reg.is_active else "⏸️"
+            c_name.markdown(f"{status_badge} **{reg.region_name}**")
+
+            btn_label = "Pause" if reg.is_active else "Resume"
+            if c_toggle.button(btn_label, key=f"tog_{reg.region_id}", use_container_width=True):
+                toggle_region_active(int(reg.region_id), not bool(reg.is_active))
+                st.cache_data.clear()
+                st.rerun()
+
+            if reg.region_name != "Delhi-NCR":
+                if c_del.button("🗑️", key=f"del_{reg.region_id}", help="Delete region & its station data"):
+                    delete_region(int(reg.region_id))
+                    st.cache_data.clear()
+                    st.rerun()
+
+# --- Main Header & Region Switcher ---
+col_title, col_reg_sel, col_refresh = st.columns([3.5, 1.8, 1])
+with col_title:
+    st.title("Live Air Quality & Hotspot Intelligence")
+    st.caption("Multi-Region PostgreSQL + PostGIS Platform (OpenAQ v3 · Open-Meteo · NASA FIRMS)")
+
+region_options = ["All Watched Regions"] + regions_df["region_name"].tolist()
+with col_reg_sel:
+    selected_region = st.selectbox("View Region", region_options, index=0)
+
+with col_refresh:
+    st.write("")
+    st.write("")
+    if st.button("Refresh View", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+# --- Load Latest Station Forecasts & Fires ---
+latest_df = conn.query(
+    """
+    SELECT DISTINCT ON (s.station_id)
+        s.station_id,
+        s.region_id,
+        COALESCE(r.region_name, 'Unassigned') AS region_name,
+        s.station_name,
+        s.city,
+        s.latitude,
+        s.longitude,
+        f.run_at,
+        f.current_pm25,
+        f.current_aqi,
+        f.predicted_pm25_24h,
+        f.predicted_aqi_24h,
+        f.cluster_id,
+        f.is_hotspot,
+        f.upwind_fire_score,
+        f.estimated_source_dir
+    FROM stations s
+    LEFT JOIN monitored_regions r ON s.region_id = r.region_id
+    JOIN forecasts_and_hotspots f ON s.station_id = f.station_id
+    WHERE s.is_active = TRUE
+    ORDER BY s.station_id, f.run_at DESC;
+    """,
+    ttl="5m",
+)
+
+fires_df = conn.query(
+    """
+    SELECT detected_at, latitude, longitude, frp, confidence, satellite
+    FROM fire_detections
+    WHERE detected_at >= NOW() - INTERVAL '24 hours'
+    ORDER BY frp DESC NULLS LAST;
+    """,
+    ttl="5m",
+)
+
+health_df = conn.query(
+    """
+    SELECT DISTINCT ON (source)
+        source,
+        status,
+        rows_upserted,
+        error_message,
+        finished_at
+    FROM pipeline_runs
+    ORDER BY source, finished_at DESC;
+    """,
+    ttl="1m",
+)
+
+# Filter stations to selected region
+if selected_region != "All Watched Regions" and not latest_df.empty:
+    view_df = latest_df[latest_df["region_name"] == selected_region].copy()
 else:
-    day_data["is_hotspot_display"] = day_data["is_hotspot"]
+    view_df = latest_df.copy()
 
-hotspot_count = int(day_data["is_hotspot_display"].sum())
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "Live Hotspots & 24h Forecast",
+        "Station & Weather Trends",
+        "Quick One-Off City Lookup",
+        "Pipeline Health",
+    ]
+)
 
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Date", str(selected_date))
-col2.metric("Total Clusters", len(day_data))
-col3.metric("Hotspot Clusters", hotspot_count)
-col4.metric("Avg PM2.5 (city)", f"{day_data['avg_pm25'].mean():.1f} µg/m³")
+# ==============================================================================
+# TAB 1: Live Hotspots & 24h Forecast
+# ==============================================================================
+with tab1:
+    if view_df.empty:
+        st.warning(
+            f"No active station readings available for '{selected_region}' right now. "
+            "Try another region or add a city with active OpenAQ v3 monitors in the sidebar."
+        )
+    else:
+        view_df = view_df.sort_values(by="current_aqi", ascending=False, na_position="last")
+        view_df["Category"] = view_df["current_aqi"].apply(aqi_category)
+        view_df["24h Change"] = view_df["predicted_aqi_24h"] - view_df["current_aqi"]
 
-# ------------------------------------------------------------------------- map
-st.subheader("Hotspot Map")
+        worst_row = view_df.iloc[0]
+        hotspot_count = int(view_df["is_hotspot"].sum())
+        avg_curr_aqi = round(view_df["current_aqi"].mean())
+        avg_pred_aqi = round(view_df["predicted_aqi_24h"].mean())
 
-m = folium.Map(location=[28.6, 77.15], zoom_start=10, tiles="OpenStreetMap")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "Peak Station AQI",
+            f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})",
+            f"{worst_row['station_name']} ({worst_row['region_name']})",
+            delta_color="inverse",
+        )
+        m2.metric(
+            "Active Hotspots",
+            f"{hotspot_count} / {len(view_df)} stations",
+            "Per-Region Top Cluster or AQI ≥ 300",
+        )
+        m3.metric(
+            "Mean AQI → 24h Forecast",
+            f"{avg_curr_aqi} → {avg_pred_aqi}",
+            f"{avg_pred_aqi - avg_curr_aqi:+d} AQI pts",
+            delta_color="inverse",
+        )
+        m4.metric(
+            "Regional Fires (Last 24h)",
+            f"{len(fires_df)} detections",
+            "VIIRS 375m Upwind Zones",
+        )
 
-for _, row in day_data.iterrows():
-    is_hot = row["is_hotspot_display"]
-    color = COLORS[int(row["cluster"]) % len(COLORS)] if is_hot else "lightblue"
+        st.subheader(f"Spatial Hotspot & Upwind Fire Map — {selected_region}")
+        show_fires = st.checkbox("Overlay NASA FIRMS active fire detections (orange dots)", value=True)
 
-    popup_text = (
-        f"<b>Cluster {int(row['cluster'])}</b><br>"
-        f"Stations: {row['num_stations']}<br>"
-        f"Avg PM2.5: {row['avg_pm25']:.1f}<br>"
-        f"Pollution Index: {row['avg_pollution_index']:.3f}<br>"
-        f"Wind Speed: {row['avg_wind_speed']:.1f} m/s<br>"
-        f"Source Direction: {row['source_direction_compass']}"
+        map_stations = view_df.copy()
+        map_stations["color"] = map_stations.apply(
+            lambda r: [220, 38, 38, 210] if r["is_hotspot"] else [37, 99, 235, 190],
+            axis=1,
+        )
+        map_stations["radius"] = map_stations["current_aqi"].fillna(100).clip(80, 450) * 4
+
+        layers = [
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=map_stations,
+                get_position="[longitude, latitude]",
+                get_fill_color="color",
+                get_radius="radius",
+                pickable=True,
+            )
+        ]
+
+        if show_fires and not fires_df.empty:
+            map_fires = fires_df.copy()
+            map_fires["station_name"] = "NASA FIRMS Fire (" + map_fires["satellite"].fillna("VIIRS") + ")"
+            map_fires["current_aqi"] = map_fires["frp"].round(1)
+            map_fires["estimated_source_dir"] = "FRP (MW): " + map_fires["frp"].fillna(0).astype(str)
+            layers.append(
+                pdk.Layer(
+                    "ScatterplotLayer",
+                    data=map_fires,
+                    get_position="[longitude, latitude]",
+                    get_fill_color=[249, 115, 22, 180],
+                    get_radius=2500,
+                    pickable=True,
+                )
+            )
+
+        center_lat = float(view_df["latitude"].mean())
+        center_lon = float(view_df["longitude"].mean())
+        if selected_region == "All Watched Regions" and view_df["region_name"].nunique() > 1:
+            zoom_level = 4.8
+        else:
+            zoom_level = 8.6 if not show_fires else 6.5
+
+        view_state = pdk.ViewState(
+            latitude=center_lat,
+            longitude=center_lon,
+            zoom=zoom_level,
+            pitch=0,
+        )
+
+        st.pydeck_chart(
+            pdk.Deck(
+                layers=layers,
+                initial_view_state=view_state,
+                tooltip={
+                    "text": "{station_name}\nAQI / FRP: {current_aqi}\nSource: {estimated_source_dir}"
+                },
+            )
+        )
+
+        st.subheader("Station Rankings & 24-Hour Predictions")
+        only_hotspots = st.checkbox("Show only flagged hotspot stations", value=False)
+        table_df = view_df[view_df["is_hotspot"]] if only_hotspots else view_df
+
+        display_cols = {
+            "region_name": "Region",
+            "station_name": "Station",
+            "current_pm25": "PM2.5 (µg/m³)",
+            "current_aqi": "Current AQI",
+            "Category": "Category",
+            "predicted_aqi_24h": "24h Forecast AQI",
+            "24h Change": "24h Delta",
+            "upwind_fire_score": "Upwind Fire Score",
+            "estimated_source_dir": "Dominant Wind & Source",
+        }
+        st.dataframe(
+            table_df[list(display_cols.keys())].rename(columns=display_cols),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+# ==============================================================================
+# TAB 2: Station & Weather Trends
+# ==============================================================================
+with tab2:
+    if view_df.empty:
+        st.info("No station data available for the selected region.")
+    else:
+        station_names = view_df["station_name"].tolist()
+        selected_name = st.selectbox("Select a Monitoring Station", station_names)
+        selected_id = view_df.loc[view_df["station_name"] == selected_name, "station_id"].iloc[0]
+
+        aq_hist = conn.query(
+            """
+            SELECT recorded_at, pm25, pm10, no2, cpcb_aqi
+            FROM air_quality_readings
+            WHERE station_id = :sid
+            ORDER BY recorded_at ASC;
+            """,
+            params={"sid": selected_id},
+            ttl="5m",
+        )
+
+        weather_hist = conn.query(
+            """
+            SELECT recorded_at, temp_c, wind_speed_ms, wind_direction_deg, boundary_layer_height_m
+            FROM weather_observations
+            WHERE station_id = :sid
+              AND recorded_at >= NOW() - INTERVAL '24 hours'
+              AND recorded_at <= NOW() + INTERVAL '24 hours'
+            ORDER BY recorded_at ASC;
+            """,
+            params={"sid": selected_id},
+            ttl="5m",
+        )
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Recorded Pollutant Concentrations (µg/m³)**")
+            if aq_hist.empty:
+                st.info("No historical readings stored for this station yet.")
+            else:
+                st.line_chart(aq_hist.set_index("recorded_at")[["pm25", "pm10", "no2"]])
+
+        with c2:
+            st.markdown("**Boundary Layer Height (m) — Past 24h & Next 24h**")
+            if weather_hist.empty:
+                st.info("No weather observations stored for this station yet.")
+            else:
+                st.line_chart(weather_hist.set_index("recorded_at")[["boundary_layer_height_m"]])
+
+        if not weather_hist.empty:
+            st.markdown("**Wind Speed (m/s) & Temperature (°C)**")
+            st.line_chart(weather_hist.set_index("recorded_at")[["wind_speed_ms", "temp_c"]])
+
+# ==============================================================================
+# TAB 3: Quick One-Off City Lookup (Does Not Save to Watchlist)
+# ==============================================================================
+with tab3:
+    st.subheader("One-Off Live Check for Any City")
+    st.write(
+        "Check live OpenAQ v3 monitors and weather for any city without adding it to your "
+        "persistent PostgreSQL watchlist."
     )
 
-    folium.CircleMarker(
-        location=[row["center_lat"], row["center_lon"]],
-        radius=10 if is_hot else 6,
-        color=color, fill=True, fill_color=color, fill_opacity=0.8,
-        popup=folium.Popup(popup_text, max_width=250),
-        tooltip=f"Cluster {int(row['cluster'])} — {row['source_direction_compass']}",
-    ).add_to(m)
+    col_in, col_scope, col_btn = st.columns([3.5, 1.3, 1.2])
+    with col_in:
+        city_query = st.text_input("Enter city name", value="Jaipur")
+    with col_scope:
+        st.write("")
+        st.write("")
+        one_off_india = st.checkbox("India only", value=True, key="one_off_india")
+    with col_btn:
+        st.write("")
+        st.write("")
+        search_clicked = st.button("Check Live AQI", use_container_width=True)
 
-    if is_hot:
-        folium.Circle(
-            location=[row["center_lat"], row["center_lon"]], radius=3000,
-            color="red", fill=False, weight=2, dash_array="5,5",
-        ).add_to(m)
+    if search_clicked and city_query.strip():
+        with st.spinner(f"Fetching live stations and weather near {city_query.strip()}..."):
+            try:
+                city_meta, city_stations_df = lookup_city_one_off(city_query.strip(), india_only=one_off_india)
+                if not city_meta:
+                    st.error(f"Could not find '{city_query}'.")
+                else:
+                    w = city_meta.get("weather") or {}
+                    st.success(
+                        f"**{city_meta['name']}, {city_meta.get('country', '')}** "
+                        f"({city_meta['latitude']:.2f}°, {city_meta['longitude']:.2f}°) — "
+                        f"Temp: **{w.get('temperature_2m', 'N/A')}°C**, "
+                        f"Humidity: **{w.get('relative_humidity_2m', 'N/A')}%**, "
+                        f"Wind: **{w.get('wind_speed_10m', 'N/A')} m/s** at **{w.get('wind_direction_10m', 'N/A')}°**"
+                    )
+                    if city_stations_df.empty:
+                        st.info("No active OpenAQ v3 monitors reported within 25 km in the last 48 hours.")
+                    else:
+                        st.dataframe(city_stations_df, use_container_width=True, hide_index=True)
+            except Exception as err:
+                st.error(f"Live lookup failed: {err}")
 
-st_folium(m, height=500, use_container_width=True)
+# ==============================================================================
+# TAB 4: Pipeline Health & Watchlist Summary
+# ==============================================================================
+with tab4:
+    st.subheader("Automated Ingestion & Analysis Audit Log")
+    if health_df.empty:
+        st.info("No pipeline runs logged yet.")
+    else:
+        st.dataframe(health_df, use_container_width=True, hide_index=True)
 
-# ------------------------------------------------------------ hotspot details
-st.subheader("Hotspot Details")
-display_cols = ["cluster", "num_stations", "avg_pm25", "avg_pollution_index",
-                "avg_wind_speed", "source_direction_compass", "is_hotspot_display"]
-st.dataframe(day_data[display_cols].sort_values("avg_pollution_index", ascending=False), width="stretch")
-st.caption("Source direction = average direction the wind blows from over the day (ERA5). "
-           "It is a rough indication only.")
-
-# --------------------------------------------------------------- forecast panel
-st.subheader("PM2.5 Forecast — Actual vs Predicted")
-st.caption("Test period only (Aug 27–31). The model predicts the next 15-minute reading from "
-           "recent readings, weather and location.")
-
-station_list = sorted(predictions["station_name"].unique())
-selected_station = st.selectbox("Select station for forecast view", station_list)
-
-station_pred = predictions[predictions["station_name"] == selected_station].sort_values("datetime_utc")
-
-if len(station_pred) > 0:
-    fig = px.line(
-        station_pred, x="datetime_utc", y=["pm25", "pm25_predicted"],
-        labels={"value": "PM2.5 (µg/m³)", "datetime_utc": "Date", "variable": "Series"},
-        title=f"Actual vs Predicted PM2.5 — {selected_station}",
-    )
-    st.plotly_chart(fig, width="stretch")
-else:
-    st.info("No forecast data available for this station (forecast only covers Aug 27-31).")
+    st.subheader("Configured Watchlist Regions in PostgreSQL")
+    st.dataframe(regions_df, use_container_width=True, hide_index=True)
