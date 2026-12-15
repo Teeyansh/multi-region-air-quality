@@ -1,20 +1,34 @@
 from datetime import datetime, timezone
+import time
 from typing import Any
 
 import requests
 from sqlalchemy import text
 
-import time
-import requests
-
 from db import engine, log_pipeline_run
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-BATCH_SIZE = 50
+BATCH_SIZE = 15
 
 
 def chunk_list(items: list[Any], size: int) -> list[list[Any]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def fetch_open_meteo_batch(params: dict[str, Any], max_retries: int = 3) -> dict | list | None:
+    for attempt in range(max_retries):
+        resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 429 or resp.status_code >= 500:
+            retry_after = resp.headers.get("Retry-After")
+            wait_s = int(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) * 3
+            print(f"Open-Meteo HTTP {resp.status_code}; retrying in {wait_s}s...")
+            time.sleep(wait_s)
+            continue
+        resp.raise_for_status()
+    print("Warning: Open-Meteo rate limit persisted after retries; skipping weather batch.")
+    return None
 
 
 def fetch_and_store_weather() -> int:
@@ -36,9 +50,13 @@ def fetch_and_store_weather() -> int:
             raise RuntimeError("No active stations found in DB. Run 01_fetch_openaq.py first.")
 
         rows_to_upsert: list[dict[str, Any]] = []
+        batches = chunk_list(list(stations), BATCH_SIZE)
 
-        # 2. Fetch weather in batched coordinate requests
-        for batch in chunk_list(list(stations), BATCH_SIZE):
+        # 2. Fetch weather in smaller batched coordinate requests with retry
+        for idx, batch in enumerate(batches):
+            if idx > 0:
+                time.sleep(1.5)
+
             lats = ",".join(f"{s['latitude']:.5f}" for s in batch)
             lons = ",".join(f"{s['longitude']:.5f}" for s in batch)
 
@@ -55,9 +73,9 @@ def fetch_and_store_weather() -> int:
                 "forecast_hours": 48,
             }
 
-            resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = fetch_open_meteo_batch(params)
+            if payload is None:
+                continue
 
             # Open-Meteo returns a dict for 1 location and a list of dicts for 2+ locations
             location_results = payload if isinstance(payload, list) else [payload]
@@ -87,7 +105,18 @@ def fetch_and_store_weather() -> int:
                         }
                     )
 
-        # 3. Bulk upsert into weather_observations
+        # 3. Bulk upsert into weather_observations (if any batches succeeded)
+        if not rows_to_upsert:
+            log_pipeline_run(
+                "open_meteo",
+                "RATE_LIMITED",
+                0,
+                started_at,
+                "Open-Meteo returned 429 on shared runner IP; weather will sync on next hourly run.",
+            )
+            print("Open-Meteo skipped due to shared-IP 429 rate limit; continuing pipeline.")
+            return 0
+
         weather_upsert = text("""
             INSERT INTO weather_observations (
                 station_id, recorded_at, temp_c, humidity_pct,
@@ -118,22 +147,6 @@ def fetch_and_store_weather() -> int:
         log_pipeline_run("open_meteo", "FAILED", 0, started_at, str(exc))
         raise
 
-
-def fetch_open_meteo_batch(params: dict, max_retries: int = 3) -> dict | None:
-    url = "https://api.open-meteo.com/v1/forecast"
-    for attempt in range(max_retries):
-        resp = requests.get(url, params=params, timeout=30)
-        if resp.status_code == 200:
-            return resp.json()
-        if resp.status_code == 429 or resp.status_code >= 500:
-            retry_after = resp.headers.get("Retry-After")
-            wait_s = int(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) * 3
-            print(f"Open-Meteo HTTP {resp.status_code}; retrying in {wait_s}s...")
-            time.sleep(wait_s)
-            continue
-        resp.raise_for_status()
-    print("Warning: Open-Meteo rate limit persisted after retries; skipping weather update for this batch.")
-    return None
 
 if __name__ == "__main__":
     fetch_and_store_weather()

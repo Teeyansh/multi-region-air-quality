@@ -198,18 +198,21 @@ def lookup_city_one_off(city_name: str, india_only: bool = True) -> tuple[dict[s
 
     lat, lon = float(city_info["latitude"]), float(city_info["longitude"])
 
-    w_resp = requests.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": lat,
-            "longitude": lon,
-            "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m",
-            "wind_speed_unit": "ms",
-        },
-        timeout=15,
-    )
-    w_resp.raise_for_status()
-    city_info["weather"] = w_resp.json().get("current") or {}
+    try:
+        w_resp = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m",
+                "wind_speed_unit": "ms",
+            },
+            timeout=15,
+        )
+        w_resp.raise_for_status()
+        city_info["weather"] = w_resp.json().get("current") or {}
+    except requests.RequestException:
+        city_info["weather"] = {}
 
     if not OPENAQ_API_KEY:
         return city_info, pd.DataFrame()
