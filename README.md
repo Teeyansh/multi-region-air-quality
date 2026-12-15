@@ -77,8 +77,8 @@ flowchart LR
 
 ### 2. Clone & Install Dependencies
 ```bash
-git clone [https://github.com/Teeyansh/delhi-ncr-air-quality.git](https://github.com/Teeyansh/delhi-ncr-air-quality.git)
-cd delhi-ncr-air-quality
+git clone [https://github.com/Teeyansh/multi-region-air-quality.git]( https://github.com/Teeyansh/multi-region-air-quality.git)
+cd multi-region-air-quality
 python -m venv venv
 .\venv\Scripts\activate
 pip install -r requirements.txt -r requirements-pipeline.txt
