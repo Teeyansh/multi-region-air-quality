@@ -15,19 +15,19 @@ def chunk_list(items: list[Any], size: int) -> list[list[Any]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
-def fetch_open_meteo_batch(params: dict[str, Any], max_retries: int = 3) -> dict | list | None:
+def fetch_open_meteo_batch(params: dict[str, Any], max_retries: int = 2) -> dict | list | None:
     for attempt in range(max_retries):
         resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
         if resp.status_code == 200:
             return resp.json()
         if resp.status_code == 429 or resp.status_code >= 500:
             retry_after = resp.headers.get("Retry-After")
-            wait_s = int(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) * 3
+            wait_s = int(retry_after) if retry_after and retry_after.isdigit() else 2
             print(f"Open-Meteo HTTP {resp.status_code}; retrying in {wait_s}s...")
             time.sleep(wait_s)
             continue
         resp.raise_for_status()
-    print("Warning: Open-Meteo rate limit persisted after retries; skipping weather batch.")
+    print("Warning: Open-Meteo rate limit persisted after retries; skipping remaining batches.")
     return None
 
 
@@ -75,7 +75,7 @@ def fetch_and_store_weather() -> int:
 
             payload = fetch_open_meteo_batch(params)
             if payload is None:
-                continue
+                break
 
             # Open-Meteo returns a dict for 1 location and a list of dicts for 2+ locations
             location_results = payload if isinstance(payload, list) else [payload]
