@@ -4,6 +4,9 @@ from typing import Any
 import requests
 from sqlalchemy import text
 
+import time
+import requests
+
 from db import engine, log_pipeline_run
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -115,6 +118,22 @@ def fetch_and_store_weather() -> int:
         log_pipeline_run("open_meteo", "FAILED", 0, started_at, str(exc))
         raise
 
+
+def fetch_open_meteo_batch(params: dict, max_retries: int = 3) -> dict | None:
+    url = "https://api.open-meteo.com/v1/forecast"
+    for attempt in range(max_retries):
+        resp = requests.get(url, params=params, timeout=30)
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 429 or resp.status_code >= 500:
+            retry_after = resp.headers.get("Retry-After")
+            wait_s = int(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt) * 3
+            print(f"Open-Meteo HTTP {resp.status_code}; retrying in {wait_s}s...")
+            time.sleep(wait_s)
+            continue
+        resp.raise_for_status()
+    print("Warning: Open-Meteo rate limit persisted after retries; skipping weather update for this batch.")
+    return None
 
 if __name__ == "__main__":
     fetch_and_store_weather()
