@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS forecasts_and_hotspots (
 
 CREATE INDEX IF NOT EXISTS idx_forecasts_run_at ON forecasts_and_hotspots (run_at DESC);
 
+ALTER TABLE forecasts_and_hotspots
+ADD COLUMN IF NOT EXISTS base_reading_at TIMESTAMPTZ;
+
+
 -- 7. Pipeline Health & Execution Logs
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     id BIGSERIAL PRIMARY KEY,

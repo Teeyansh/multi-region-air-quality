@@ -11,30 +11,10 @@ from sqlalchemy import text
 
 from db import engine, log_pipeline_run
 
-PM25_BREAKPOINTS: list[tuple[float, float, int, int]] = [
-    (0, 30, 0, 50),
-    (30, 60, 51, 100),
-    (60, 90, 101, 200),
-    (90, 120, 201, 300),
-    (120, 250, 301, 400),
-    (250, 500, 401, 500),
-]
-
-
-def clean_num(val: Any, default: float) -> float:
-    """Safely replace None or pandas NaN with a finite float fallback."""
-    if val is None or pd.isna(val):
-        return default
-    return float(val)
-
-
-def pm25_to_aqi(pm25: float | None) -> int | None:
-    if pm25 is None or pd.isna(pm25) or pm25 < 0:
-        return None
-    for bp_lo, bp_hi, i_lo, i_hi in PM25_BREAKPOINTS:
-        if bp_lo <= pm25 <= bp_hi:
-            return round(i_lo + ((i_hi - i_lo) / (bp_hi - bp_lo)) * (pm25 - bp_lo))
-    return 500
+try:
+    from utils import compute_sub_index
+except ImportError:
+    from src.utils import compute_sub_index
 
 
 def degrees_to_compass(deg: float | None) -> str:
@@ -50,7 +30,7 @@ def angular_diff_deg(a: float, b: float) -> float:
 
 
 def assign_region_clusters(region_df: pd.DataFrame) -> pd.Series:
-    """Cluster stations within a single region from cleanest (0) to worst (k-1) by CPCB AQI."""
+    """Cluster fresh stations within a single region from cleanest (0) to worst (k-1)."""
     pollutant_cols = ["pm25", "pm10", "no2", "so2", "co", "o3"]
     feat_matrix = region_df[pollutant_cols].copy()
     for col in pollutant_cols:
@@ -78,20 +58,20 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
 
     station_filter = "AND s.region_id = :rid" if region_id is not None else ""
     weather_station_filter = (
-        "WHERE station_id IN (SELECT station_id FROM stations WHERE is_active = TRUE AND region_id = :rid)"
+        "AND station_id IN (SELECT station_id FROM stations WHERE is_active = TRUE AND region_id = :rid)"
         if region_id is not None
         else ""
     )
-    precip_station_filter = "AND station_id IN (SELECT station_id FROM stations WHERE is_active = TRUE AND region_id = :rid)" if region_id is not None else ""
     query_params: dict[str, Any] = {"rid": region_id} if region_id is not None else {}
 
     try:
         with engine.connect() as conn:
+            # Only cluster and forecast stations with fresh readings (<= 6 hours old)
             aq_df = pd.read_sql(
                 text(f"""
                     SELECT DISTINCT ON (s.station_id)
                         s.station_id,
-                        COALESCE(s.region_id, 1) AS region_id,
+                        s.region_id,
                         s.station_name,
                         r.recorded_at AS aq_time,
                         r.pm25,
@@ -104,7 +84,8 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                     FROM stations s
                     JOIN air_quality_readings r ON s.station_id = r.station_id
                     WHERE s.is_active = TRUE
-                      AND r.recorded_at >= NOW() - INTERVAL '36 hours'
+                      AND s.region_id IS NOT NULL
+                      AND r.recorded_at >= NOW() - INTERVAL '6 hours'
                       {station_filter}
                     ORDER BY s.station_id, r.recorded_at DESC;
                 """),
@@ -113,7 +94,9 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
             )
 
             if aq_df.empty:
-                raise RuntimeError("No recent air quality readings found. Run 01_fetch_openaq.py first.")
+                log_pipeline_run("analysis_forecast", "SUCCESS", 0, started_at)
+                print("Analysis & forecast skipped: 0 stations with readings <= 6 hours old.")
+                return 0
 
             curr_weather_df = pd.read_sql(
                 text(f"""
@@ -125,7 +108,8 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                         temp_c,
                         humidity_pct
                     FROM weather_observations
-                    {weather_station_filter}
+                    WHERE recorded_at BETWEEN NOW() - INTERVAL '48 hours' AND NOW() + INTERVAL '72 hours'
+                      {weather_station_filter}
                     ORDER BY station_id, ABS(EXTRACT(EPOCH FROM (recorded_at - NOW())));
                 """),
                 conn,
@@ -139,7 +123,8 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                         wind_speed_ms AS fut_wind_speed_ms,
                         boundary_layer_height_m AS fut_blh_m
                     FROM weather_observations
-                    {weather_station_filter}
+                    WHERE recorded_at BETWEEN NOW() - INTERVAL '48 hours' AND NOW() + INTERVAL '72 hours'
+                      {weather_station_filter}
                     ORDER BY station_id, ABS(EXTRACT(EPOCH FROM (recorded_at - (NOW() + INTERVAL '24 hours'))));
                 """),
                 conn,
@@ -154,7 +139,7 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                     FROM weather_observations
                     WHERE recorded_at > NOW()
                       AND recorded_at <= NOW() + INTERVAL '24 hours'
-                      {precip_station_filter}
+                      {weather_station_filter}
                     GROUP BY station_id;
                 """),
                 conn,
@@ -172,6 +157,7 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                     JOIN fire_detections f
                       ON ST_DWithin(s.geom, f.geom, 400000)
                     WHERE s.is_active = TRUE
+                      AND s.region_id IS NOT NULL
                       {station_filter}
                       AND f.detected_at >= NOW() - INTERVAL '24 hours'
                       AND ST_Distance(s.geom, f.geom) > 50;
@@ -186,9 +172,12 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
             .merge(precip_df, on="station_id", how="left")
         )
 
-        # Wind-aligned Upwind Fire Score per station
+        # Wind-aligned Upwind Fire Score per station (None when wind direction is missing)
         wind_lookup = dict(zip(df["station_id"], df["wind_direction_deg"]))
-        upwind_scores: dict[str, float] = {sid: 0.0 for sid in df["station_id"]}
+        upwind_scores: dict[str, float | None] = {
+            sid: (None if pd.isna(wdeg) else 0.0)
+            for sid, wdeg in wind_lookup.items()
+        }
 
         for row in station_fires_df.itertuples(index=False):
             wind_deg = wind_lookup.get(row.station_id)
@@ -199,9 +188,12 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
             if diff <= 60.0:
                 alignment = math.cos(math.radians(diff))
                 dist = max(float(row.distance_km), 5.0)
-                upwind_scores[row.station_id] += (float(row.frp) * alignment) / dist
+                current_score = upwind_scores[row.station_id] or 0.0
+                upwind_scores[row.station_id] = current_score + (float(row.frp) * alignment) / dist
 
-        df["upwind_fire_score"] = df["station_id"].map(upwind_scores).round(2)
+        df["upwind_fire_score"] = df["station_id"].map(
+            lambda sid: round(upwind_scores[sid], 2) if upwind_scores[sid] is not None else None
+        )
 
         # Per-region KMeans hotspot clustering
         df["cluster_id"] = 0
@@ -219,68 +211,75 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
         for row in df.itertuples(index=False):
             curr_pm25 = None if pd.isna(row.pm25) else float(row.pm25)
             curr_aqi = None if pd.isna(row.cpcb_aqi) else int(round(float(row.cpcb_aqi)))
+            base_reading_at = row.aq_time.to_pydatetime() if hasattr(row.aq_time, "to_pydatetime") else row.aq_time
 
-            curr_wind = clean_num(row.wind_speed_ms, 2.0)
-            curr_blh = clean_num(row.boundary_layer_height_m, 500.0)
-            fut_wind = clean_num(row.fut_wind_speed_ms, 2.0)
-            fut_blh = clean_num(row.fut_blh_m, 500.0)
-            precip_24h = clean_num(row.precip_next_24h, 0.0)
+            weather_ok = all(
+                pd.notna(v)
+                for v in (
+                    row.wind_speed_ms,
+                    row.boundary_layer_height_m,
+                    row.fut_wind_speed_ms,
+                    row.fut_blh_m,
+                )
+            )
 
-            curr_vent = max(curr_wind * curr_blh, 150.0)
-            fut_vent = max(fut_wind * fut_blh, 150.0)
+            fire_score = None if pd.isna(row.upwind_fire_score) else float(row.upwind_fire_score)
 
-            dispersion_factor = float(np.clip((curr_vent / fut_vent) ** 0.35, 0.72, 1.32))
-            fire_boost = 0.35 * min(float(row.upwind_fire_score), 80.0)
-            rain_factor = 0.85 if precip_24h >= 1.0 else 1.0
+            if weather_ok and curr_pm25 is not None:
+                curr_vent = max(float(row.wind_speed_ms) * float(row.boundary_layer_height_m), 150.0)
+                fut_vent = max(float(row.fut_wind_speed_ms) * float(row.fut_blh_m), 150.0)
 
-            if curr_pm25 is not None:
+                dispersion_factor = float(np.clip((curr_vent / fut_vent) ** 0.35, 0.72, 1.32))
+                fire_boost = 0.35 * min(fire_score or 0.0, 80.0)
+                precip_24h = 0.0 if pd.isna(row.precip_next_24h) else float(row.precip_next_24h)
+                rain_factor = 0.85 if precip_24h >= 1.0 else 1.0
+
                 pred_pm25 = round(max((curr_pm25 * dispersion_factor + fire_boost) * rain_factor, 5.0), 1)
-                pm25_pred_aqi = pm25_to_aqi(pred_pm25)
+                pred_aqi = compute_sub_index("pm25", pred_pm25)
             else:
                 pred_pm25 = None
-                pm25_pred_aqi = None
+                pred_aqi = None
 
-            if curr_aqi is not None:
-                scaled_curr_aqi = round(max((curr_aqi * dispersion_factor + fire_boost * 1.5) * rain_factor, 10.0))
-                pred_aqi = max(pm25_pred_aqi or 0, scaled_curr_aqi)
+            if pd.isna(row.wind_direction_deg):
+                source_dir = "Variable (Wind Data Missing)"
             else:
-                pred_aqi = pm25_pred_aqi
-
-            compass = degrees_to_compass(row.wind_direction_deg)
-            if row.upwind_fire_score >= 10.0:
-                source_dir = f"{compass} (Upwind Fires + Urban)"
-            elif row.upwind_fire_score > 0.0:
-                source_dir = f"{compass} (Minor Upwind Fires)"
-            else:
-                source_dir = f"{compass} (Local Urban / Traffic)"
+                compass = degrees_to_compass(row.wind_direction_deg)
+                if (fire_score or 0.0) >= 10.0:
+                    source_dir = f"{compass} (Upwind Fires + Urban)"
+                elif (fire_score or 0.0) > 0.0:
+                    source_dir = f"{compass} (Minor Upwind Fires)"
+                else:
+                    source_dir = f"{compass} (Local Urban / Traffic)"
 
             records_to_upsert.append(
                 {
                     "station_id": row.station_id,
                     "run_at": run_at,
+                    "base_reading_at": base_reading_at,
                     "current_pm25": curr_pm25,
                     "current_aqi": curr_aqi,
                     "predicted_pm25_24h": pred_pm25,
                     "predicted_aqi_24h": pred_aqi,
                     "cluster_id": int(row.cluster_id),
                     "is_hotspot": bool(row.is_hotspot),
-                    "upwind_fire_score": float(row.upwind_fire_score),
+                    "upwind_fire_score": fire_score,
                     "estimated_source_dir": source_dir,
                 }
             )
 
         upsert_sql = text("""
             INSERT INTO forecasts_and_hotspots (
-                station_id, run_at, current_pm25, current_aqi,
+                station_id, run_at, base_reading_at, current_pm25, current_aqi,
                 predicted_pm25_24h, predicted_aqi_24h, cluster_id,
                 is_hotspot, upwind_fire_score, estimated_source_dir
             )
             VALUES (
-                :station_id, :run_at, :current_pm25, :current_aqi,
+                :station_id, :run_at, :base_reading_at, :current_pm25, :current_aqi,
                 :predicted_pm25_24h, :predicted_aqi_24h, :cluster_id,
                 :is_hotspot, :upwind_fire_score, :estimated_source_dir
             )
             ON CONFLICT (station_id, run_at) DO UPDATE SET
+                base_reading_at = EXCLUDED.base_reading_at,
                 current_pm25 = EXCLUDED.current_pm25,
                 current_aqi = EXCLUDED.current_aqi,
                 predicted_pm25_24h = EXCLUDED.predicted_pm25_24h,
@@ -298,7 +297,7 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
         hotspot_count = sum(1 for r in records_to_upsert if r["is_hotspot"])
         log_pipeline_run("analysis_forecast", "SUCCESS", rows_count, started_at)
         print(
-            f"Analysis & forecast complete: {rows_count} stations processed, "
+            f"Analysis & forecast complete: {rows_count} fresh stations processed, "
             f"{hotspot_count} active hotspots identified."
         )
         return rows_count

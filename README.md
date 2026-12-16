@@ -1,133 +1,158 @@
 # Multi-Region Live Air Quality & Hotspot Intelligence
 
-An automated geospatial data-engineering and forecasting platform that continuously ingests live air-quality readings across **multiple monitored cities and regions**, joins them with batched weather forecasts and near real-time satellite fire detections in **PostgreSQL + PostGIS**, attributes upwind smoke transport using spatial SQL, classifies per-region multi-pollutant **hotspots**, forecasts **24-hour PM2.5 and Instantaneous CPCB AQI**, and serves everything through a decoupled **Streamlit + PyDeck dashboard**.
+An automated, multi-region air quality ingestion, spatial hotspot clustering, and 24-hour PM2.5/AQI forecasting platform built on **PostgreSQL + PostGIS**, **OpenAQ v3**, **Open-Meteo**, **NASA FIRMS (VIIRS)**, and **Streamlit**.
 
-Pre-configured with **Delhi-NCR** (`bbox` mode) as the primary benchmark region, the system allows adding, pausing, or switching between any city in India or worldwide directly from the dashboard sidebar.
-
-> **Dashboard:** `streamlit run app/dashboard.py` &nbsp;|&nbsp;
-> **Background Worker:** `python src/scheduler.py --run-now` &nbsp;|&nbsp;
-> **Forecast Evaluation:** `python src/05_evaluate_forecast.py`
+**Live Dashboard:** [multi-region-air-quality.streamlit.app](https://multi-region-air-quality-jsaczytndtmbojrqtvyrty.streamlit.app)
 
 ---
 
 ## Architecture & Data Flow
 
-```mermaid
-flowchart LR
-    R[(monitored_regions)] --> A[01_fetch_openaq.py: OpenAQ v3]
-    R --> C[03_fetch_firms.py: NASA FIRMS VIIRS]
-    A --> D[(PostgreSQL + PostGIS)]
-    B[02_fetch_weather.py: Open-Meteo] --> D
-    C --> D
-    D --> E[04_run_analysis.py: PostGIS Upwind Cone + Per-Region KMeans + 24h AQI]
-    E --> D
-    E --> V[05_evaluate_forecast.py: MAE vs Persistence Baselines]
-    D --> F[Streamlit + PyDeck Dashboard]
-    G[APScheduler Worker] -. triggers .-> A
-    G -. triggers .-> B
-    G -. triggers .-> C
-    G -. chains .-> E
+```text
+┌──────────────────────┐   ┌──────────────────────┐   ┌──────────────────────┐
+│     OpenAQ v3 API    │   │   Open-Meteo API     │   │  NASA FIRMS (VIIRS)  │
+│  Hourly Pollutants   │   │  Wind, BLH, Precip   │   │ 375m Active Fires    │
+└──────────┬───────────┘   └──────────┬───────────┘   └──────────┬───────────┘
+           │                          │                          │
+           └──────────────────────────┼──────────────────────────┘
+                                      ▼
+                     ┌─────────────────────────────────┐
+                     │   Python ETL & Spatial Engine   │
+                     │  (GitHub Actions + On-Demand)   │
+                     └────────────────┬────────────────┘
+                                      │
+                                      ▼
+                     ┌─────────────────────────────────┐
+                     │   Neon PostgreSQL + PostGIS     │
+                     │  • monitored_regions            │
+                     │  • stations & air_quality_...   │
+                     │  • weather_observations         │
+                     │  • fire_detections (GEOGRAPHY)  │
+                     │  • forecasts_and_hotspots       │
+                     │  • pipeline_runs (audit log)    │
+                     └────────────────┬────────────────┘
+                                      │
+                                      ▼
+                     ┌─────────────────────────────────┐
+                     │       Streamlit Dashboard       │
+                     │  • Live Hotspots & Fire Map     │
+                     │  • Station & Weather Trends     │
+                     │  • One-Off Global City Lookup   │
+                     │  • Pipeline Health & Audit Log  │
+                     └─────────────────────────────────┘
 ```
+
+### How the Dashboard & Pipeline Interact
+* **Scheduled Full-Watchlist Runs:** `.github/workflows/pipeline.yml` runs hourly (`cron: 0 * * * *`, subject to standard GitHub Actions queue latency) and supports manual `workflow_dispatch` triggers with `concurrency` protection so runs do not overlap.
+* **On-Demand Single-Region Ingestion:** `app/dashboard.py` reads from Neon PostgreSQL with TTL-cached queries (`60s` for audit/watchlist tables, `300s` for maps/charts) and imports the `src/` pipeline modules directly. When a visitor adds a new city to the watchlist (up to 10 active regions), the app geocodes the city, fetches its OpenAQ v3 stations, and runs weather, FIRMS, and spatial analysis scoped strictly to `--region-id` so additions complete in seconds without reprocessing existing regions.
+* **Access Controls:** Anyone can explore watched regions, run unlimited one-off global city checks without writing to the database, or add new cities up to the active watchlist cap. Pausing or deleting regions requires `ADMIN_PASSWORD`.
 
 ---
 
 ## Methodology & Known Limitations
 
-### 1. Instantaneous CPCB AQI vs. Official Daily Bulletin AQI
-* Official CPCB daily AQI bulletins compute **24-hour rolling averages** for `PM2.5`, `PM10`, `NO₂`, and `SO₂` and **8-hour rolling averages** for `CO` and `O₃`.
-* Because newly added cities in the watchlist do not yet have 24 hours of stored history, this pipeline computes **Instantaneous CPCB AQI** (the maximum piecewise-linear CPCB sub-index across the latest hourly pollutant readings) so live spikes appear immediately. Both the dashboard and logs label this metric as **Instantaneous AQI** to distinguish it from 24-hour bulletin averages.
+### 1. Ingestion Lookback vs. 6-Hour Freshness Cutoff
+* **Backfilling Delayed Feeds:** State pollution control boards frequently publish to OpenAQ v3 several hours late. `01_fetch_openaq.py` uses a rolling lookback window with idempotent `INSERT ... ON CONFLICT DO UPDATE` upserts to backfill late readings without duplicates.
+* **Strict 6-Hour Cutoff for Analysis & Scoring:** To prevent stale readings (18–36+ hours old) from distorting current conditions or 24-hour forecast benchmarks, `04_run_analysis.py` only clusters and forecasts stations whose latest reading is **$\le 6$ hours old** (`NOW() - INTERVAL '6 hours'`). Each forecast stores its exact source timestamp in `base_reading_at`, and `05_evaluate_forecast.py` only scores pairs where `run_at - base_reading_at <= 6 hours`. Older stations still appear on the dashboard via `LEFT JOIN LATERAL` with an explicit age label (`stale`) and `Forecast pending`.
 
-### 2. Forecast Validation Protocol (`src/05_evaluate_forecast.py`)
-* Replacing v1's offline XGBoost model with a physics-based atmospheric ventilation heuristic (`wind_speed × boundary_layer_height` + upwind fire transport + precipitation washout) enables immediate 24-hour predictions for newly added cities without waiting weeks to accumulate training history.
-* Every hourly forecast is logged to `forecasts_and_hotspots` and scored by `src/05_evaluate_forecast.py` against actual station readings 24 hours later (`±1h` window) using **MAE** and **RMSE** across two benchmarks:
-   * **Baseline 1 — "Same as now" (24h persistence):** $\hat{y}_{t+24} = y_t$
-   * **Baseline 2 — "Same hour yesterday" (diurnal persistence):** $\hat{y}_{t+24} = y_{t-24}$
-* When the physics heuristic underperforms either persistence baseline on a region (such as stable winter inversion regimes where persistence is strong), the evaluation report flags that region for supervised **XGBoost retraining** once 30+ days of hourly snapshots accumulate.
+### 2. Upwind Fire Attribution (PostGIS + VIIRS)
+* `03_fetch_firms.py` queries NASA FIRMS Near Real-Time VIIRS feeds (`VIIRS_NOAA20_NRT`, `VIIRS_NOAA21_NRT`) across a dynamic `±4.0°` (~400 km) bounding box around each active region.
+* Using PostGIS `ST_DWithin` (400 km radius) and `ST_Azimuth`, `04_run_analysis.py` computes a wind-aligned **Upwind Fire Score** for each station by summing $\frac{\text{FRP} \times \cos(\Delta\theta)}{\max(\text{distance\_km}, 5.0)}$ over all fires within a **$\pm 60^\circ$ upwind cone** of the station's current wind vector. If wind direction is unavailable, `upwind_fire_score` is stored as `NULL` rather than `0`.
 
-### 3. Upwind Fire Attribution Heuristics
-* `03_fetch_firms.py` queries NASA FIRMS VIIRS 375 m detections within a $\pm 4.0^\circ$ (~400 km) box around each active region, and `04_run_analysis.py` weights fires within a $\pm 60^\circ$ upwind cone by $\text{FRP} \times \cos(\theta) / d_{\text{km}}$.
-* These cone and decay weights are physical transport assumptions validated empirically via `evaluate_fire_attribution()` in `src/05_evaluate_forecast.py`, which compares observed `PM2.5` distributions on high-fire-score hours ($\ge 10$) against zero-fire hours—particularly during the October–November crop-residue burning window.
+### 3. Per-Region K-Means Hotspot Detection
+* Within each active region, `assign_region_clusters()` standardizes the latest multi-pollutant vector (`PM2.5`, `PM10`, `NO2`, `SO2`, `CO`, `O3`) using `StandardScaler` and partitions stations into $k = \min(3, n_{\text{stations}})$ clusters via `KMeans`.
+* Clusters are ranked from cleanest (`0`) to most polluted (`k - 1`) by mean CPCB AQI. Stations in the highest-pollution cluster with `AQI >= 150`—or any station with `AQI >= 300`—are flagged as active hotspots. Regions with only 1 active station skip multi-station clustering.
 
-### 4. Chemical Regime Clustering (`KMeans`) vs. Spatial Hotspots
-* Within each region, `KMeans` clusters stations in **6-dimensional standardized pollutant space** (`PM2.5`, `PM10`, `NO₂`, `SO₂`, `CO`, `O₃`), not geographic `(lat, lon)` coordinates. Flagged hotspots (`top cluster AND Instantaneous AQI >= 150`, or unconditionally `>= 300`) therefore represent **chemical/severity outlier regimes** rather than contiguous spatial clusters.
-* Adding **Getis-Ord $G_i^*$** spatial autocorrelation over PostGIS inverse-distance weights is planned on the roadmap to distinguish spatially clustered pollution plumes from isolated roadside monitors.
+### 4. Physics-Guided 24-Hour PM2.5 & AQI Forecast
+* **No Synthetic Weather Fallbacks:** If current or `+24h` wind speed or boundary-layer height (BLH) is missing from Open-Meteo, the forecast is skipped (`NULL`) rather than defaulting to constant values (which would otherwise simulate a persistence forecast).
+* **Unit-Consistent Formulation:** Predicted 24-hour $\text{PM}_{2.5}$ ($\mu\text{g/m}^3$) is computed from boundary-layer ventilation ratio ($\text{wind\_speed} \times \text{BLH}$), upwind fire loading, and 24-hour cumulative precipitation washout:
+  $$\widehat{\text{PM}}_{2.5}(t + 24\text{h}) = \max\Big(\big(\text{PM}_{2.5}(t) \cdot \text{clip}\big((V_t / V_{t+24})^{0.35}, 0.72, 1.32\big) + 0.35 \cdot \min(\text{FireScore}, 80)\big) \cdot R_{24}, \; 5.0\Big)$$
+  where $R_{24} = 0.85$ when forecast 24-hour precipitation is $\ge 1.0\text{ mm}$ and $1.0$ otherwise. Predicted 24-hour AQI is then derived directly from $\widehat{\text{PM}}_{2.5}(t + 24\text{h})$ via CPCB breakpoints (`compute_sub_index("pm25", ...)`).
+* **Scope & Limitations:** Dashboard AQI values represent **instantaneous hourly CPCB sub-indices** (the maximum sub-index across available pollutants at that hour), whereas official CPCB daily bulletins use 24-hour or 8-hour rolling averages. The dispersion formula is a deterministic physical heuristic designed as a transparent baseline prior to supervised ML retraining.
 
 ---
 
-## Quick Start (One-Command PostGIS via Docker)
+## Forecast Evaluation (`05_evaluate_forecast.py`)
 
-### 1. Prerequisites
-* **Docker Desktop** (or Docker Engine with Compose) and **Python 3.10+**
-* Free API keys for **OpenAQ v3** ([explore.openaq.org](https://explore.openaq.org)) and **NASA FIRMS** ([firms.modaps.eosdis.nasa.gov/api/map_key/](https://firms.modaps.eosdis.nasa.gov/api/map_key/))
+Every hourly forecast logged in `forecasts_and_hotspots` is automatically validated 24 hours later against actual OpenAQ v3 observations (`t + 24h ± 1h`) and compared against two persistence baselines:
+1. **Same as now (`t`):** Assumes tomorrow's AQI equals today's reading.
+2. **Same hour yesterday (`t - 24h`):** Assumes tomorrow's AQI matches the same diurnal hour 24 hours earlier.
 
-### 2. Clone, Start PostGIS & Install Dependencies
+Run validation manually:
 ```bash
-git clone [https://github.com/Teeyansh/multi-region-air-quality.git](https://github.com/Teeyansh/multi-region-air-quality.git)
-cd multi-region-air-quality
-cp .env.example .env
-# Edit .env and add your OPENAQ_API_KEY and FIRMS_MAP_KEY
-
-docker compose up -d
-python -m venv venv
-.\venv\Scripts\activate
-pip install -r requirements.txt
-```
-`docker compose up -d` starts PostgreSQL 16 + PostGIS (`air_quality_db` on port `5432`) and automatically executes `db/schema.sql` on first boot. Both the pipeline scripts and Streamlit dashboard read credentials solely from `.env`.
-
-### 3. Run the Worker, Dashboard & Tests
-```bash
-# Terminal 1: Run full ingestion + analysis immediately, then stay active on schedule
-python src/scheduler.py --run-now
-
-# Terminal 2: Launch the live Streamlit + PyDeck dashboard
-streamlit run app/dashboard.py
-
-# Run unit tests (CPCB breakpoints + upwind cone geometry)
-pytest -v
-
-# Evaluate 24h forecast MAE against persistence baselines & check fire attribution
 python src/05_evaluate_forecast.py
 ```
 
+*(Populate the table below after running the pipeline for 24–72+ hours with fresh `base_reading_at` records:)*
+
+| Model / Baseline | Paired Samples ($n$) | MAE (AQI) | RMSE (AQI) |
+| :--- | :---: | :---: | :---: |
+| **Physics Dispersion Formula** | — | — | — |
+| **Baseline 1: Same as now ($t$)** | — | — | — |
+| **Baseline 2: Same hour yesterday ($t - 24\text{h}$)** | — | — | — |
+
 ---
 
-## Cloud Deployment (Neon / Supabase + Streamlit Community Cloud)
-
-1. **Managed PostGIS Database:** Create a free PostgreSQL project on **Neon** or **Supabase**, enable the spatial extension (`CREATE EXTENSION IF NOT EXISTS postgis;`), and run `db/schema.sql` in its SQL editor.
-2. **Scheduled Ingestion:** Configure `.github/workflows/pipeline.yml` with `DATABASE_URL`, `OPENAQ_API_KEY`, and `FIRMS_MAP_KEY` as repository secrets to execute `01` → `04` hourly.
-3. **Hosted Dashboard:** Deploy `app/dashboard.py` on **Streamlit Community Cloud** and set `DATABASE_URL` in the app's Secrets panel.
-
----
-
-## Repository Layout
+## Repository Structure
 
 ```text
 multi-region-air-quality/
+├── .github/workflows/
+│   └── pipeline.yml            # Hourly scheduled ETL + manual workflow_dispatch
 ├── app/
-│   └── dashboard.py              # 4-tab Streamlit + PyDeck dashboard & watchlist manager
+│   └── dashboard.py            # Streamlit multi-region intelligence & one-off lookup app
 ├── db/
-│   └── schema.sql                # PostGIS extension, 8 tables, constraints, and spatial indexes
+│   └── schema.sql              # PostgreSQL + PostGIS tables, indexes, and constraints
 ├── src/
-│   ├── db.py                     # SQLAlchemy engine (.env / st.secrets) & pipeline_runs logger
-│   ├── 01_fetch_openaq.py        # Multi-region OpenAQ v3 ingestion & Instantaneous CPCB AQI
-│   ├── 02_fetch_weather.py       # 3-hourly batched Open-Meteo weather & forecast ingestion
-│   ├── 03_fetch_firms.py         # Dynamic upwind-box NASA FIRMS VIIRS 375m fire ingestion
-│   ├── 04_run_analysis.py        # PostGIS upwind fire scoring, per-region KMeans & 24h forecast
-│   ├── 05_evaluate_forecast.py   # 24h forecast MAE vs. persistence baselines & fire-score check
-│   ├── scheduler.py              # Standalone BackgroundScheduler worker (--run-now supported)
-│   └── utils.py                  # Shared helper utilities
-├── tests/
-│   ├── conftest.py
-│   ├── test_aqi_and_upwind.py    # Unit tests for CPCB breakpoints & ±60° upwind cone math
-│   └── test_utils.py
-├── .env.example                  # Single environment variable template
-├── .gitignore
-├── docker-compose.yml            # One-command PostgreSQL 16 + PostGIS setup
-├── LICENSE
-├── README.md
-└── requirements.txt              # Consolidated Python dependencies
+│   ├── db.py                   # SQLAlchemy engine (pool_pre_ping) & pipeline_runs logger
+│   ├── utils.py                # Shared CPCB AQI breakpoints & sub-index calculations
+│   ├── 01_fetch_openaq.py      # OpenAQ v3 station & pollutant ingestion (--region-id)
+│   ├── 02_fetch_weather.py     # Batched Open-Meteo wind, BLH & precip fetch (--region-id)
+│   ├── 03_fetch_firms.py       # NASA FIRMS VIIRS 375m active fire ingestion (--region-id)
+│   ├── 04_run_analysis.py      # Upwind cone scoring, K-Means clustering & 24h forecast
+│   └── 05_evaluate_forecast.py # +24h MAE/RMSE validation vs. persistence baselines
+├── tests/                      # Unit tests for CPCB AQI math and upwind-cone geometry
+├── Dockerfile                  # Containerized runtime for pipeline & dashboard
+└── requirements.txt
 ```
 
-## License
+---
 
-MIT — see [LICENSE](LICENSE).
+## Local Setup & Usage
+
+1. **Clone the repository and install dependencies:**
+   ```bash
+   git clone [https://github.com/Teeyansh/multi-region-air-quality.git](https://github.com/Teeyansh/multi-region-air-quality.git)
+   cd multi-region-air-quality
+   python -m venv .venv
+   source .venv/bin/activate        # Windows: .venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
+
+2. **Configure environment variables:**
+   Create a `.env` file in the project root:
+   ```env
+   DATABASE_URL=postgresql+psycopg2://user:password@host/dbname?sslmode=require
+   OPENAQ_API_KEY=your_openaq_v3_key
+   FIRMS_MAP_KEY=your_nasa_firms_key
+   ADMIN_PASSWORD=your_dashboard_admin_password
+   ```
+
+3. **Initialize PostgreSQL + PostGIS schema:**
+   ```bash
+   psql "$DATABASE_URL" -f db/schema.sql
+   ```
+
+4. **Run the pipeline (all active regions or a single `--region-id`):**
+   ```bash
+   python src/01_fetch_openaq.py
+   python src/02_fetch_weather.py
+   python src/03_fetch_firms.py
+   python src/04_run_analysis.py
+   ```
+
+5. **Launch the Streamlit dashboard & run tests:**
+   ```bash
+   streamlit run app/dashboard.py
+   pytest
+   ```

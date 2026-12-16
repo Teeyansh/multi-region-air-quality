@@ -1,3 +1,4 @@
+import hmac
 import importlib.util
 import os
 import sys
@@ -115,8 +116,15 @@ def geocode_city(city_name: str, india_only: bool = True) -> dict[str, Any] | No
     return results[0] if results else None
 
 
-def add_city_to_watchlist(city_name: str, india_only: bool = True) -> tuple[bool, str]:
+def add_city_to_watchlist(city_name: str, india_only: bool = True, is_admin: bool = False) -> tuple[bool, str]:
     """Geocode a city, insert into monitored_regions, and ingest its initial live data."""
+    with engine.connect() as db_conn:
+        active_count = db_conn.execute(
+            text("SELECT COUNT(*) FROM monitored_regions WHERE is_active = TRUE;")
+        ).scalar() or 0
+        if active_count >= MAX_ACTIVE_REGIONS and not is_admin:
+            return False, f"Watchlist limit reached ({MAX_ACTIVE_REGIONS} active cities)."
+
     place = geocode_city(city_name, india_only=india_only)
     if not place:
         scope = "in India" if india_only else "globally"
@@ -128,30 +136,49 @@ def add_city_to_watchlist(city_name: str, india_only: bool = True) -> tuple[bool
     approx_bbox = f"{lon - 0.23:.2f},{lat - 0.23:.2f},{lon + 0.23:.2f},{lat + 0.23:.2f}"
 
     with engine.begin() as db_conn:
-        row = db_conn.execute(
+        # Block near-duplicate regions within ~25 km (e.g., "Delhi" when "Delhi-NCR" exists)
+        existing = db_conn.execute(
             text("""
+                SELECT region_name FROM monitored_regions
+                WHERE ABS(center_lat - :lat) < 0.25 AND ABS(center_lon - :lon) < 0.25
+                LIMIT 1;
+            """),
+            {"lat": lat, "lon": lon},
+        ).fetchone()
+        if existing and existing[0].lower() != display_name.lower():
+            return False, f"'{display_name}' overlaps with existing watchlist region '{existing[0]}'."
+
+        conflict_clause = (
+            "bbox = EXCLUDED.bbox, center_lat = EXCLUDED.center_lat, center_lon = EXCLUDED.center_lon, is_active = TRUE"
+            if is_admin
+            else "bbox = EXCLUDED.bbox, center_lat = EXCLUDED.center_lat, center_lon = EXCLUDED.center_lon"
+        )
+        row = db_conn.execute(
+            text(f"""
                 INSERT INTO monitored_regions (
                     region_name, query_mode, bbox, center_lat, center_lon, radius_m, is_active
                 )
                 VALUES (:name, 'radius', :bbox, :lat, :lon, 25000, TRUE)
                 ON CONFLICT (region_name) DO UPDATE SET
-                    bbox = EXCLUDED.bbox,
-                    center_lat = EXCLUDED.center_lat,
-                    center_lon = EXCLUDED.center_lon,
-                    is_active = TRUE
-                RETURNING region_id;
+                    {conflict_clause}
+                RETURNING region_id, (xmax = 0) AS is_new, is_active;
             """),
             {"name": display_name, "bbox": approx_bbox, "lat": lat, "lon": lon},
         ).fetchone()
-        new_region_id = int(row[0])
+        new_region_id, is_new, is_active = int(row[0]), bool(row[1]), bool(row[2])
 
-    # Run immediate ingestion + analysis scoped strictly to the newly added region
+    if not is_active:
+        return False, f"'{display_name}' is currently paused on the watchlist."
+
     readings_saved = fetch_openaq_fn(region_id=new_region_id)
     if readings_saved == 0:
-        return (
-            True,
-            f"Added '{display_name}' to watchlist, but OpenAQ v3 has 0 active monitors within 25 km right now.",
-        )
+        if is_new:
+            with engine.begin() as db_conn:
+                db_conn.execute(
+                    text("DELETE FROM monitored_regions WHERE region_id = :rid;"),
+                    {"rid": new_region_id},
+                )
+        return False, f"No active OpenAQ monitors within 25 km of '{display_name}', so it wasn't added."
 
     fetch_weather_fn(region_id=new_region_id)
     fetch_firms_fn(region_id=new_region_id)
@@ -304,7 +331,7 @@ with st.sidebar:
 
     admin_secret = get_secret_or_env("ADMIN_PASSWORD") or ""
     entered_pw = st.text_input("Admin password (for pause/delete)", type="password")
-    is_admin = bool(admin_secret) and (entered_pw == admin_secret)
+    is_admin = bool(admin_secret) and hmac.compare_digest(entered_pw.encode(), admin_secret.encode())
 
     active_count = int(regions_df["is_active"].sum()) if not regions_df.empty else 0
     add_submitted = False
@@ -325,7 +352,7 @@ with st.sidebar:
     if add_submitted and new_city.strip():
         with st.spinner(f"Adding {new_city.strip()} & pulling live API data..."):
             try:
-                ok, msg = add_city_to_watchlist(new_city.strip(), india_only=india_scope)
+                ok, msg = add_city_to_watchlist(new_city.strip(), india_only=india_scope, is_admin=is_admin)
                 st.cache_data.clear()
                 if ok:
                     st.success(msg)
@@ -390,6 +417,7 @@ latest_df = run_query_5m(
         s.latitude,
         s.longitude,
         f.run_at,
+        lr.recorded_at AS reading_time,
         COALESCE(f.current_pm25, lr.pm25) AS current_pm25,
         COALESCE(f.current_aqi, lr.cpcb_aqi) AS current_aqi,
         f.predicted_pm25_24h,
@@ -417,7 +445,7 @@ latest_df = run_query_5m(
         LIMIT 1
     ) f ON TRUE
     LEFT JOIN LATERAL (
-        SELECT pm25, cpcb_aqi
+        SELECT recorded_at, pm25, cpcb_aqi
         FROM air_quality_readings a
         WHERE a.station_id = s.station_id
         ORDER BY recorded_at DESC
@@ -450,11 +478,21 @@ health_df = run_query_1m(
     """
 )
 
-# Filter stations to selected region
-if selected_region != "All Watched Regions" and not latest_df.empty:
-    view_df = latest_df[latest_df["region_name"] == selected_region].copy()
+# Filter stations & fires to selected region
+if selected_region != "All Watched Regions":
+    view_df = latest_df[latest_df["region_name"] == selected_region].copy() if not latest_df.empty else latest_df.copy()
+    if not view_df.empty:
+        clat = float(view_df["latitude"].mean())
+        clon = float(view_df["longitude"].mean())
+        fires_view = fires_df[
+            fires_df["latitude"].between(clat - 4.0, clat + 4.0)
+            & fires_df["longitude"].between(clon - 4.0, clon + 4.0)
+            ]
+    else:
+        fires_view = fires_df.iloc[0:0]
 else:
     view_df = latest_df.copy()
+    fires_view = fires_df
 
 tab1, tab2, tab3, tab4 = st.tabs(
     [
@@ -478,6 +516,15 @@ with tab1:
         view_df = view_df.sort_values(by="current_aqi", ascending=False, na_position="last")
         view_df["Category"] = view_df["current_aqi"].apply(aqi_category)
         view_df["24h Change"] = view_df["predicted_aqi_24h"] - view_df["current_aqi"]
+
+        now_utc = pd.Timestamp.now(tz="UTC")
+        reading_ts = pd.to_datetime(view_df["reading_time"], utc=True)
+        age_hours = (now_utc - reading_ts).dt.total_seconds() / 3600.0
+        view_df["Last Reading"] = age_hours.apply(
+            lambda h: "N/A"
+            if pd.isna(h)
+            else (f"{int(h * 60)}m ago" if h < 1 else (f"{h:.1f}h ago" if h <= 3 else f"{h:.1f}h ago (stale)"))
+        )
 
         worst_row = view_df.iloc[0]
         hotspot_count = int(view_df["is_hotspot"].sum())
@@ -521,7 +568,7 @@ with tab1:
         )
         m4.metric(
             "Regional Fires (Last 24h)",
-            f"{len(fires_df)} detections",
+            f"{len(fires_view)} detections",
             "VIIRS 375m Upwind Zones",
         )
         st.caption(
@@ -560,8 +607,8 @@ with tab1:
             )
         ]
 
-        if show_fires and not fires_df.empty:
-            map_fires = fires_df.copy()
+        if show_fires and not fires_view.empty:
+            map_fires = fires_view.copy()
             map_fires["station_name"] = "NASA FIRMS Fire (" + map_fires["satellite"].fillna("VIIRS") + ")"
             map_fires["tooltip_aqi"] = map_fires["frp"].round(1).fillna(0).astype(str) + " MW"
             map_fires["tooltip_source"] = "FRP (MW): " + map_fires["frp"].fillna(0).astype(str)
@@ -607,6 +654,7 @@ with tab1:
         display_cols = {
             "region_name": "Region",
             "station_name": "Station",
+            "Last Reading": "Last Reading",
             "current_pm25": "PM2.5 (µg/m³)",
             "current_aqi": "Instantaneous AQI",
             "Category": "Category",
@@ -637,6 +685,7 @@ with tab2:
             SELECT recorded_at, pm25, pm10, no2, cpcb_aqi
             FROM air_quality_readings
             WHERE station_id = :sid
+              AND recorded_at >= NOW() - INTERVAL '7 days'
             ORDER BY recorded_at ASC;
             """,
             params={"sid": selected_id},
@@ -656,7 +705,7 @@ with tab2:
 
         c1, c2 = st.columns(2)
         with c1:
-            st.markdown("**Recorded Pollutant Concentrations (µg/m³)**")
+            st.markdown("**Recorded Pollutant Concentrations (µg/m³ — Last 7 Days)**")
             if aq_hist.empty:
                 st.info("No historical readings stored for this station yet.")
             else:

@@ -55,11 +55,13 @@ def evaluate_logged_forecasts() -> pd.DataFrame:
             LIMIT 1
         ) yest ON TRUE
         WHERE f.predicted_aqi_24h IS NOT NULL
+          AND f.predicted_pm25_24h IS NOT NULL
+          AND f.base_reading_at IS NOT NULL
+          AND (f.run_at - f.base_reading_at) <= INTERVAL '6 hours'
           AND actual.cpcb_aqi IS NOT NULL;
     """)
     with engine.connect() as conn:
         return pd.read_sql(query, conn)
-
 
 def print_forecast_metrics(df: pd.DataFrame) -> None:
     if df.empty:
