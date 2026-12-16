@@ -104,7 +104,7 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
                     FROM stations s
                     JOIN air_quality_readings r ON s.station_id = r.station_id
                     WHERE s.is_active = TRUE
-                      AND r.recorded_at >= NOW() - INTERVAL '12 hours'
+                      AND r.recorded_at >= NOW() - INTERVAL '36 hours'
                       {station_filter}
                     ORDER BY s.station_id, r.recorded_at DESC;
                 """),
