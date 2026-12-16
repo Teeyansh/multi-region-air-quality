@@ -12,6 +12,9 @@ import streamlit as st
 from dotenv import load_dotenv
 from sqlalchemy import text
 
+# Load .env before importing src/ modules so API keys and DATABASE_URL are available immediately
+load_dotenv()
+
 # Ensure src/ modules can be imported cleanly without colliding with the root db/ SQL folder
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT_DIR / "src"
@@ -29,8 +32,6 @@ fetch_weather_fn = importlib.import_module("02_fetch_weather").fetch_and_store_w
 fetch_firms_fn = importlib.import_module("03_fetch_firms").fetch_and_store_firms
 run_analysis_fn = importlib.import_module("04_run_analysis").run_spatial_and_forecast_analysis
 
-load_dotenv()
-
 st.set_page_config(
     page_title="Multi-Region Live Air Quality & Hotspot Intelligence",
     page_icon="🌫️",
@@ -39,7 +40,7 @@ st.set_page_config(
 
 
 def get_secret_or_env(key: str) -> str | None:
-    """Read from .env / environment first, with an optional fallback to st.secrets for cloud hosting."""
+    """Read from .env / environment first, falling back to st.secrets on Streamlit Cloud."""
     val = os.getenv(key)
     if val:
         return val
@@ -51,6 +52,7 @@ def get_secret_or_env(key: str) -> str | None:
 
 OPENAQ_API_KEY = get_secret_or_env("OPENAQ_API_KEY")
 OPENAQ_BASE_URL = "https://api.openaq.org/v3"
+MAX_ACTIVE_REGIONS = 10
 
 CPCB_BREAKPOINTS: dict[str, list[tuple[float, float, int, int]]] = {
     "pm25": [(0, 30, 0, 50), (30, 60, 51, 100), (60, 90, 101, 200), (90, 120, 201, 300), (120, 250, 301, 400), (250, 500, 401, 500)],
@@ -92,7 +94,7 @@ def aqi_category(aqi: float | int | None) -> str:
 
 
 def compute_sub_index(pollutant: str, val: float | None) -> int | None:
-    if val is None or val < 0:
+    if val is None or pd.isna(val) or val < 0:
         return None
     for bp_lo, bp_hi, i_lo, i_hi in CPCB_BREAKPOINTS.get(pollutant, []):
         if bp_lo <= val <= bp_hi:
@@ -143,7 +145,7 @@ def add_city_to_watchlist(city_name: str, india_only: bool = True) -> tuple[bool
         ).fetchone()
         new_region_id = int(row[0])
 
-    # Run immediate ingestion + analysis for the newly added region
+    # Run immediate ingestion + analysis scoped strictly to the newly added region
     readings_saved = fetch_openaq_fn(region_id=new_region_id)
     if readings_saved == 0:
         return (
@@ -298,12 +300,27 @@ regions_df = run_query_1m(
 # ==============================================================================
 with st.sidebar:
     st.header("Monitored Watchlist")
-    st.caption("Cities here are tracked automatically every hour by `scheduler.py`.")
+    st.caption("Cities here are tracked automatically every hour.")
 
-    with st.form("add_city_form", clear_on_submit=True):
-        new_city = st.text_input("Add city to watchlist", placeholder="e.g., Mumbai, Bengaluru, Jaipur")
-        india_scope = st.checkbox("Restrict search to India", value=True)
-        add_submitted = st.form_submit_button("Add & Fetch Live Data", use_container_width=True)
+    admin_secret = get_secret_or_env("ADMIN_PASSWORD") or ""
+    entered_pw = st.text_input("Admin password (for pause/delete)", type="password")
+    is_admin = bool(admin_secret) and (entered_pw == admin_secret)
+
+    active_count = int(regions_df["is_active"].sum()) if not regions_df.empty else 0
+    add_submitted = False
+    new_city = ""
+    india_scope = True
+
+    if active_count >= MAX_ACTIVE_REGIONS and not is_admin:
+        st.info(
+            f"Watchlist limit reached ({MAX_ACTIVE_REGIONS} cities). "
+            "Use 'Quick One-Off City Lookup' to check any city live."
+        )
+    else:
+        with st.form("add_city_form", clear_on_submit=True):
+            new_city = st.text_input("Add city to watchlist", placeholder="e.g., Mumbai, Bengaluru, Jaipur")
+            india_scope = st.checkbox("Restrict search to India", value=True)
+            add_submitted = st.form_submit_button("Add & Fetch Live Data", use_container_width=True)
 
     if add_submitted and new_city.strip():
         with st.spinner(f"Adding {new_city.strip()} & pulling live API data..."):
@@ -324,21 +341,25 @@ with st.sidebar:
         st.info("No regions in watchlist.")
     else:
         for reg in regions_df.itertuples(index=False):
-            c_name, c_toggle, c_del = st.columns([3, 1.3, 1])
             status_badge = "🟢" if reg.is_active else "⏸️"
-            c_name.markdown(f"{status_badge} **{reg.region_name}**")
+            if is_admin:
+                c_name, c_toggle, c_del = st.columns([3, 1.3, 1])
+                c_name.markdown(f"{status_badge} **{reg.region_name}**")
 
-            btn_label = "Pause" if reg.is_active else "Resume"
-            if c_toggle.button(btn_label, key=f"tog_{reg.region_id}", use_container_width=True):
-                toggle_region_active(int(reg.region_id), not bool(reg.is_active))
-                st.cache_data.clear()
-                st.rerun()
-
-            if reg.region_name != "Delhi-NCR":
-                if c_del.button("🗑️", key=f"del_{reg.region_id}", help="Delete region & its station data"):
-                    delete_region(int(reg.region_id))
+                btn_label = "Pause" if reg.is_active else "Resume"
+                if c_toggle.button(btn_label, key=f"tog_{reg.region_id}", use_container_width=True):
+                    toggle_region_active(int(reg.region_id), not bool(reg.is_active))
                     st.cache_data.clear()
                     st.rerun()
+
+                if reg.region_name != "Delhi-NCR":
+                    if c_del.button("🗑️", key=f"del_{reg.region_id}", help="Delete region & its station data"):
+                        delete_region(int(reg.region_id))
+                        st.cache_data.clear()
+                        st.rerun()
+            else:
+                state_text = "Active" if reg.is_active else "Paused"
+                st.markdown(f"{status_badge} **{reg.region_name}** · _{state_text}_")
 
 # --- Main Header & Region Switcher ---
 col_title, col_reg_sel, col_refresh = st.columns([3.5, 1.8, 1])
@@ -357,10 +378,10 @@ with col_refresh:
         st.cache_data.clear()
         st.rerun()
 
-# --- Load Latest Station Forecasts & Fires ---
+# --- Load Latest Station Forecasts & Raw Readings (LATERAL LEFT JOIN) ---
 latest_df = run_query_5m(
     """
-    SELECT DISTINCT ON (s.station_id)
+    SELECT
         s.station_id,
         s.region_id,
         COALESCE(r.region_name, 'Unassigned') AS region_name,
@@ -369,19 +390,41 @@ latest_df = run_query_5m(
         s.latitude,
         s.longitude,
         f.run_at,
-        f.current_pm25,
-        f.current_aqi,
+        COALESCE(f.current_pm25, lr.pm25) AS current_pm25,
+        COALESCE(f.current_aqi, lr.cpcb_aqi) AS current_aqi,
         f.predicted_pm25_24h,
         f.predicted_aqi_24h,
         f.cluster_id,
-        f.is_hotspot,
+        COALESCE(f.is_hotspot, FALSE) AS is_hotspot,
         f.upwind_fire_score,
         f.estimated_source_dir
     FROM stations s
     LEFT JOIN monitored_regions r ON s.region_id = r.region_id
-    JOIN forecasts_and_hotspots f ON s.station_id = f.station_id
+    LEFT JOIN LATERAL (
+        SELECT
+            run_at,
+            current_pm25,
+            current_aqi,
+            predicted_pm25_24h,
+            predicted_aqi_24h,
+            cluster_id,
+            is_hotspot,
+            upwind_fire_score,
+            estimated_source_dir
+        FROM forecasts_and_hotspots f
+        WHERE f.station_id = s.station_id
+        ORDER BY run_at DESC
+        LIMIT 1
+    ) f ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT pm25, cpcb_aqi
+        FROM air_quality_readings a
+        WHERE a.station_id = s.station_id
+        ORDER BY recorded_at DESC
+        LIMIT 1
+    ) lr ON TRUE
     WHERE s.is_active = TRUE
-    ORDER BY s.station_id, f.run_at DESC;
+    ORDER BY s.station_id;
     """
 )
 
@@ -438,13 +481,30 @@ with tab1:
 
         worst_row = view_df.iloc[0]
         hotspot_count = int(view_df["is_hotspot"].sum())
-        avg_curr_aqi = round(view_df["current_aqi"].mean())
-        avg_pred_aqi = round(view_df["predicted_aqi_24h"].mean())
+        curr_mean = view_df["current_aqi"].mean()
+        pred_mean = view_df["predicted_aqi_24h"].mean()
+
+        peak_val = (
+            f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})"
+            if pd.notna(worst_row["current_aqi"])
+            else "N/A"
+        )
+        if pd.notna(curr_mean) and pd.notna(pred_mean):
+            avg_curr_aqi = round(curr_mean)
+            avg_pred_aqi = round(pred_mean)
+            forecast_val = f"{avg_curr_aqi} → {avg_pred_aqi}"
+            forecast_delta = f"{avg_pred_aqi - avg_curr_aqi:+d} AQI pts"
+        elif pd.notna(curr_mean):
+            forecast_val = f"{round(curr_mean)} → Pending"
+            forecast_delta = "Forecast pending"
+        else:
+            forecast_val = "N/A"
+            forecast_delta = "Forecast pending"
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(
             "Peak Instantaneous AQI",
-            f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})",
+            peak_val,
             f"{worst_row['station_name']} ({worst_row['region_name']})",
             delta_color="inverse",
         )
@@ -455,8 +515,8 @@ with tab1:
         )
         m3.metric(
             "Mean Inst. AQI → 24h Forecast",
-            f"{avg_curr_aqi} → {avg_pred_aqi}",
-            f"{avg_pred_aqi - avg_curr_aqi:+d} AQI pts",
+            forecast_val,
+            forecast_delta,
             delta_color="inverse",
         )
         m4.metric(
@@ -469,6 +529,12 @@ with tab1:
             "(official CPCB daily bulletins use 24-hour/8-hour rolling averages)."
         )
 
+        if len(view_df) == 1:
+            st.info(
+                f"Only 1 active monitor is reporting in '{selected_region}', "
+                "so multi-station hotspot clustering is skipped."
+            )
+
         st.subheader(f"Spatial Hotspot & Upwind Fire Map — {selected_region}")
         show_fires = st.checkbox("Overlay NASA FIRMS active fire detections (orange dots)", value=True)
 
@@ -478,6 +544,10 @@ with tab1:
             axis=1,
         )
         map_stations["radius"] = map_stations["current_aqi"].fillna(100).clip(80, 450) * 4
+        map_stations["tooltip_aqi"] = map_stations["current_aqi"].apply(
+            lambda x: str(int(x)) if pd.notna(x) else "N/A"
+        )
+        map_stations["tooltip_source"] = map_stations["estimated_source_dir"].fillna("Forecast pending")
 
         layers = [
             pdk.Layer(
@@ -493,8 +563,8 @@ with tab1:
         if show_fires and not fires_df.empty:
             map_fires = fires_df.copy()
             map_fires["station_name"] = "NASA FIRMS Fire (" + map_fires["satellite"].fillna("VIIRS") + ")"
-            map_fires["current_aqi"] = map_fires["frp"].round(1)
-            map_fires["estimated_source_dir"] = "FRP (MW): " + map_fires["frp"].fillna(0).astype(str)
+            map_fires["tooltip_aqi"] = map_fires["frp"].round(1).fillna(0).astype(str) + " MW"
+            map_fires["tooltip_source"] = "FRP (MW): " + map_fires["frp"].fillna(0).astype(str)
             layers.append(
                 pdk.Layer(
                     "ScatterplotLayer",
@@ -525,7 +595,7 @@ with tab1:
                 layers=layers,
                 initial_view_state=view_state,
                 tooltip={
-                    "text": "{station_name}\nInst. AQI / FRP: {current_aqi}\nSource: {estimated_source_dir}"
+                    "text": "{station_name}\nInst. AQI / FRP: {tooltip_aqi}\nSource: {tooltip_source}"
                 },
             )
         )
