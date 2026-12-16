@@ -95,7 +95,7 @@ def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
             )
 
             if aq_df.empty:
-                log_pipeline_run("analysis_forecast", "SUCCESS", 0, started_at)
+                log_pipeline_run("analysis_forecast", "SKIPPED", 0, started_at)
                 print("Analysis & forecast skipped: 0 stations with readings <= 6 hours old.")
                 return 0
 

@@ -28,6 +28,14 @@ _src_db = importlib.util.module_from_spec(_db_spec)
 _db_spec.loader.exec_module(_src_db)
 engine = _src_db.engine
 
+_utils_spec = importlib.util.spec_from_file_location("src_utils", SRC_DIR / "utils.py")
+assert _utils_spec is not None and _utils_spec.loader is not None
+_src_utils = importlib.util.module_from_spec(_utils_spec)
+_utils_spec.loader.exec_module(_src_utils)
+CPCB_BREAKPOINTS = _src_utils.CPCB_BREAKPOINTS
+aqi_category = _src_utils.aqi_category
+compute_sub_index = _src_utils.compute_sub_index
+
 fetch_openaq_fn = importlib.import_module("01_fetch_openaq").fetch_and_store_openaq
 fetch_weather_fn = importlib.import_module("02_fetch_weather").fetch_and_store_weather
 fetch_firms_fn = importlib.import_module("03_fetch_firms").fetch_and_store_firms
@@ -55,15 +63,6 @@ OPENAQ_API_KEY = get_secret_or_env("OPENAQ_API_KEY")
 OPENAQ_BASE_URL = "https://api.openaq.org/v3"
 MAX_ACTIVE_REGIONS = 10
 
-CPCB_BREAKPOINTS: dict[str, list[tuple[float, float, int, int]]] = {
-    "pm25": [(0, 30, 0, 50), (30, 60, 51, 100), (60, 90, 101, 200), (90, 120, 201, 300), (120, 250, 301, 400), (250, 500, 401, 500)],
-    "pm10": [(0, 50, 0, 50), (50, 100, 51, 100), (100, 250, 101, 200), (250, 350, 201, 300), (350, 430, 301, 400), (430, 1000, 401, 500)],
-    "no2": [(0, 40, 0, 50), (40, 80, 51, 100), (80, 180, 101, 200), (180, 280, 201, 300), (280, 400, 301, 400), (400, 1000, 401, 500)],
-    "so2": [(0, 40, 0, 50), (40, 80, 51, 100), (80, 380, 101, 200), (380, 800, 201, 300), (800, 1600, 301, 400), (1600, 3000, 401, 500)],
-    "co": [(0.0, 1.0, 0, 50), (1.0, 2.0, 51, 100), (2.0, 10.0, 101, 200), (10.0, 17.0, 201, 300), (17.0, 34.0, 301, 400), (34.0, 100.0, 401, 500)],
-    "o3": [(0, 50, 0, 50), (50, 100, 51, 100), (100, 168, 101, 200), (168, 208, 201, 300), (208, 748, 301, 400), (748, 1500, 401, 500)],
-}
-
 
 @st.cache_data(ttl=60)
 def run_query_1m(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
@@ -75,32 +74,6 @@ def run_query_1m(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame
 def run_query_5m(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
     with engine.connect() as db_conn:
         return pd.read_sql(text(sql), db_conn, params=params)
-
-
-def aqi_category(aqi: float | int | None) -> str:
-    if aqi is None or pd.isna(aqi):
-        return "Unknown"
-    val = int(aqi)
-    if val <= 50:
-        return "Good"
-    if val <= 100:
-        return "Satisfactory"
-    if val <= 200:
-        return "Moderate"
-    if val <= 300:
-        return "Poor"
-    if val <= 400:
-        return "Very Poor"
-    return "Severe"
-
-
-def compute_sub_index(pollutant: str, val: float | None) -> int | None:
-    if val is None or pd.isna(val) or val < 0:
-        return None
-    for bp_lo, bp_hi, i_lo, i_hi in CPCB_BREAKPOINTS.get(pollutant, []):
-        if bp_lo <= val <= bp_hi:
-            return round(i_lo + ((i_hi - i_lo) / (bp_hi - bp_lo)) * (val - bp_lo))
-    return 500
 
 
 def geocode_city(city_name: str, india_only: bool = True) -> dict[str, Any] | None:
@@ -170,7 +143,17 @@ def add_city_to_watchlist(city_name: str, india_only: bool = True, is_admin: boo
     if not is_active:
         return False, f"'{display_name}' is currently paused on the watchlist."
 
-    readings_saved = fetch_openaq_fn(region_id=new_region_id)
+    try:
+        readings_saved = fetch_openaq_fn(region_id=new_region_id)
+    except Exception:
+        if is_new:
+            with engine.begin() as db_conn:
+                db_conn.execute(
+                    text("DELETE FROM monitored_regions WHERE region_id = :rid;"),
+                    {"rid": new_region_id},
+                )
+        raise
+
     if readings_saved == 0:
         if is_new:
             with engine.begin() as db_conn:
@@ -405,7 +388,7 @@ with col_refresh:
         st.cache_data.clear()
         st.rerun()
 
-# --- Load Latest Station Forecasts & Raw Readings (LATERAL LEFT JOIN) ---
+# --- Load Latest Readings & Recent Forecasts (<= 3h old) ---
 latest_df = run_query_5m(
     """
     SELECT
@@ -418,8 +401,8 @@ latest_df = run_query_5m(
         s.longitude,
         f.run_at,
         lr.recorded_at AS reading_time,
-        COALESCE(f.current_pm25, lr.pm25) AS current_pm25,
-        COALESCE(f.current_aqi, lr.cpcb_aqi) AS current_aqi,
+        lr.pm25 AS current_pm25,
+        lr.cpcb_aqi AS current_aqi,
         f.predicted_pm25_24h,
         f.predicted_aqi_24h,
         f.cluster_id,
@@ -431,8 +414,6 @@ latest_df = run_query_5m(
     LEFT JOIN LATERAL (
         SELECT
             run_at,
-            current_pm25,
-            current_aqi,
             predicted_pm25_24h,
             predicted_aqi_24h,
             cluster_id,
@@ -441,6 +422,7 @@ latest_df = run_query_5m(
             estimated_source_dir
         FROM forecasts_and_hotspots f
         WHERE f.station_id = s.station_id
+          AND f.run_at >= NOW() - INTERVAL '3 hours'
         ORDER BY run_at DESC
         LIMIT 1
     ) f ON TRUE
@@ -513,72 +495,88 @@ with tab1:
             "Try another region or add a city with active OpenAQ v3 monitors in the sidebar."
         )
     else:
-        view_df = view_df.sort_values(by="current_aqi", ascending=False, na_position="last")
-        view_df["Category"] = view_df["current_aqi"].apply(aqi_category)
-        view_df["24h Change"] = view_df["predicted_aqi_24h"] - view_df["current_aqi"]
-
         now_utc = pd.Timestamp.now(tz="UTC")
         reading_ts = pd.to_datetime(view_df["reading_time"], utc=True)
-        age_hours = (now_utc - reading_ts).dt.total_seconds() / 3600.0
-        view_df["Last Reading"] = age_hours.apply(
+        view_df["age_hours"] = (now_utc - reading_ts).dt.total_seconds() / 3600.0
+        view_df["is_fresh"] = view_df["age_hours"].notna() & (view_df["age_hours"] <= 6.0)
+
+        view_df = view_df.sort_values(
+            by=["is_fresh", "current_aqi"], ascending=[False, False], na_position="last"
+        )
+        view_df["Category"] = view_df["current_aqi"].apply(aqi_category)
+        view_df["current_pm25_aqi"] = view_df["current_pm25"].apply(
+            lambda x: compute_sub_index("pm25", float(x)) if pd.notna(x) else None
+        )
+        view_df["24h Change"] = view_df["predicted_aqi_24h"] - view_df["current_pm25_aqi"]
+        view_df["Last Reading"] = view_df["age_hours"].apply(
             lambda h: "N/A"
             if pd.isna(h)
-            else (f"{int(h * 60)}m ago" if h < 1 else (f"{h:.1f}h ago" if h <= 3 else f"{h:.1f}h ago (stale)"))
+            else (f"{int(h * 60)}m ago" if h < 1 else (f"{h:.1f}h ago" if h <= 6 else f"{h:.1f}h ago (stale)"))
         )
 
-        worst_row = view_df.iloc[0]
-        hotspot_count = int(view_df["is_hotspot"].sum())
-        curr_mean = view_df["current_aqi"].mean()
-        pred_mean = view_df["predicted_aqi_24h"].mean()
-
-        peak_val = (
-            f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})"
-            if pd.notna(worst_row["current_aqi"])
-            else "N/A"
-        )
-        if pd.notna(curr_mean) and pd.notna(pred_mean):
-            avg_curr_aqi = round(curr_mean)
-            avg_pred_aqi = round(pred_mean)
-            forecast_val = f"{avg_curr_aqi} → {avg_pred_aqi}"
-            forecast_delta = f"{avg_pred_aqi - avg_curr_aqi:+d} AQI pts"
-        elif pd.notna(curr_mean):
-            forecast_val = f"{round(curr_mean)} → Pending"
-            forecast_delta = "Forecast pending"
-        else:
-            forecast_val = "N/A"
-            forecast_delta = "Forecast pending"
+        fresh_df = view_df[view_df["is_fresh"]].copy()
+        st.caption(f"{len(fresh_df)} of {len(view_df)} stations reported in the last 6 h")
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            "Peak Instantaneous AQI",
-            peak_val,
-            f"{worst_row['station_name']} ({worst_row['region_name']})",
-            delta_color="inverse",
-        )
-        m2.metric(
-            "Active Hotspots",
-            f"{hotspot_count} / {len(view_df)} stations",
-            "Per-Region Top Cluster (AQI ≥ 150) or ≥ 300",
-        )
-        m3.metric(
-            "Mean Inst. AQI → 24h Forecast",
-            forecast_val,
-            forecast_delta,
-            delta_color="inverse",
-        )
+        if fresh_df.empty:
+            m1.metric("Peak Instantaneous AQI", "No station reported in the last 6 h", selected_region)
+            m2.metric("Active Hotspots", f"0 / {len(view_df)} stations", "Requires readings ≤ 6h old")
+            m3.metric("Mean PM2.5 AQI → 24h Forecast", "N/A", "No fresh readings")
+        else:
+            worst_row = fresh_df.iloc[0]
+            hotspot_count = int(fresh_df["is_hotspot"].sum())
+            curr_pm25_aqi_mean = fresh_df["current_pm25_aqi"].mean()
+            pred_aqi_mean = fresh_df["predicted_aqi_24h"].mean()
+
+            peak_val = (
+                f"{int(worst_row['current_aqi'])} ({aqi_category(worst_row['current_aqi'])})"
+                if pd.notna(worst_row["current_aqi"])
+                else "N/A"
+            )
+            if pd.notna(curr_pm25_aqi_mean) and pd.notna(pred_aqi_mean):
+                avg_curr = round(curr_pm25_aqi_mean)
+                avg_pred = round(pred_aqi_mean)
+                forecast_val = f"{avg_curr} → {avg_pred}"
+                forecast_delta = f"{avg_pred - avg_curr:+d} PM2.5 AQI pts"
+            elif pd.notna(curr_pm25_aqi_mean):
+                forecast_val = f"{round(curr_pm25_aqi_mean)} → Pending"
+                forecast_delta = "Forecast pending"
+            else:
+                forecast_val = "N/A"
+                forecast_delta = "Forecast pending"
+
+            m1.metric(
+                "Peak Instantaneous AQI",
+                peak_val,
+                f"{worst_row['station_name']} ({worst_row['region_name']})",
+                delta_color="inverse",
+            )
+            m2.metric(
+                "Active Hotspots",
+                f"{hotspot_count} / {len(fresh_df)} fresh stations",
+                "Per-Region Top Cluster (AQI ≥ 150) or ≥ 300",
+            )
+            m3.metric(
+                "Mean PM2.5 AQI → 24h Forecast",
+                forecast_val,
+                forecast_delta,
+                delta_color="inverse",
+            )
+
         m4.metric(
             "Regional Fires (Last 24h)",
             f"{len(fires_view)} detections",
             "VIIRS 375m Upwind Zones",
         )
         st.caption(
-            "Note: Instantaneous AQI reflects the maximum CPCB sub-index from the latest hourly readings "
-            "(official CPCB daily bulletins use 24-hour/8-hour rolling averages)."
+            "Note: Instantaneous AQI reflects the maximum CPCB sub-index from the latest hourly readings; "
+            "24h forecasts predict PM2.5 (µg/m³) converted to its CPCB PM2.5 sub-index. Stale stations (> 6h) "
+            "are greyed out on the map and excluded from hotspot clustering and forecasts."
         )
 
-        if len(view_df) == 1:
+        if len(fresh_df) == 1:
             st.info(
-                f"Only 1 active monitor is reporting in '{selected_region}', "
+                f"Only 1 fresh monitor reported in '{selected_region}' in the last 6 hours, "
                 "so multi-station hotspot clustering is skipped."
             )
 
@@ -586,15 +584,21 @@ with tab1:
         show_fires = st.checkbox("Overlay NASA FIRMS active fire detections (orange dots)", value=True)
 
         map_stations = view_df.copy()
-        map_stations["color"] = map_stations.apply(
-            lambda r: [220, 38, 38, 210] if r["is_hotspot"] else [37, 99, 235, 190],
+
+        def station_marker_color(r: pd.Series) -> list[int]:
+            if not r["is_fresh"]:
+                return [148, 163, 184, 150]  # Grey for stale stations (> 6h)
+            if r["is_hotspot"]:
+                return [220, 38, 38, 210]  # Red for active hotspots
+            return [37, 99, 235, 190]  # Blue for fresh non-hotspot stations
+
+        map_stations["color"] = map_stations.apply(station_marker_color, axis=1)
+        map_stations["radius"] = map_stations["current_aqi"].fillna(100).clip(80, 450) * 4
+        map_stations["tooltip_aqi"] = map_stations.apply(
+            lambda r: f"{int(r['current_aqi'])} ({r['Last Reading']})" if pd.notna(r["current_aqi"]) else "N/A",
             axis=1,
         )
-        map_stations["radius"] = map_stations["current_aqi"].fillna(100).clip(80, 450) * 4
-        map_stations["tooltip_aqi"] = map_stations["current_aqi"].apply(
-            lambda x: str(int(x)) if pd.notna(x) else "N/A"
-        )
-        map_stations["tooltip_source"] = map_stations["estimated_source_dir"].fillna("Forecast pending")
+        map_stations["tooltip_source"] = map_stations["estimated_source_dir"].fillna("Forecast pending / stale")
 
         layers = [
             pdk.Layer(
@@ -649,7 +653,7 @@ with tab1:
 
         st.subheader("Station Rankings & 24-Hour Predictions")
         only_hotspots = st.checkbox("Show only flagged hotspot stations", value=False)
-        table_df = view_df[view_df["is_hotspot"]] if only_hotspots else view_df
+        table_df = view_df[view_df["is_hotspot"] & view_df["is_fresh"]] if only_hotspots else view_df
 
         display_cols = {
             "region_name": "Region",
@@ -658,8 +662,8 @@ with tab1:
             "current_pm25": "PM2.5 (µg/m³)",
             "current_aqi": "Instantaneous AQI",
             "Category": "Category",
-            "predicted_aqi_24h": "24h Forecast AQI",
-            "24h Change": "24h Delta",
+            "predicted_aqi_24h": "24h Forecast AQI (PM2.5-based)",
+            "24h Change": "24h PM2.5 AQI Delta",
             "upwind_fire_score": "Upwind Fire Score",
             "estimated_source_dir": "Dominant Wind & Source",
         }
