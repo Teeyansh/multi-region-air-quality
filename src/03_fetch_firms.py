@@ -1,3 +1,4 @@
+import argparse
 import csv
 import io
 import os
@@ -32,11 +33,16 @@ def parse_firms_timestamp(acq_date: str, acq_time: str) -> datetime:
     return dt_naive.replace(tzinfo=timezone.utc)
 
 
-def get_dynamic_upwind_boxes() -> list[str]:
-    """Compute a padded ~400 km bounding box for each active monitored region."""
+def get_dynamic_upwind_boxes(region_id: int | None = None) -> list[str]:
+    """Compute a padded ~400 km bounding box for active monitored regions (optionally one region)."""
+    region_filter = "AND r.region_id = :rid" if region_id is not None else ""
+    params: dict[str, Any] = {"pad": UPWIND_PAD_DEG}
+    if region_id is not None:
+        params["rid"] = region_id
+
     with engine.connect() as conn:
         rows = conn.execute(
-            text("""
+            text(f"""
                 SELECT
                     r.region_id,
                     COALESCE(MIN(s.longitude), r.center_lon) - :pad AS min_lon,
@@ -47,9 +53,10 @@ def get_dynamic_upwind_boxes() -> list[str]:
                 LEFT JOIN stations s
                   ON r.region_id = s.region_id AND s.is_active = TRUE
                 WHERE r.is_active = TRUE
+                  {region_filter}
                 GROUP BY r.region_id, r.center_lon, r.center_lat;
             """),
-            {"pad": UPWIND_PAD_DEG},
+            params,
         ).mappings().all()
 
     boxes: list[str] = []
@@ -65,14 +72,14 @@ def get_dynamic_upwind_boxes() -> list[str]:
     return boxes or ["73.50,27.00,79.50,32.50"]
 
 
-def fetch_and_store_firms(day_range: int = 2) -> int:
+def fetch_and_store_firms(day_range: int = 2, region_id: int | None = None) -> int:
     started_at = datetime.now(timezone.utc)
 
     try:
         if not FIRMS_MAP_KEY:
             raise ValueError("FIRMS_MAP_KEY is missing in .env")
 
-        upwind_boxes = get_dynamic_upwind_boxes()
+        upwind_boxes = get_dynamic_upwind_boxes(region_id=region_id)
         deduped_fires: dict[tuple[float, float, datetime, str], dict[str, Any]] = {}
 
         for bbox in upwind_boxes:
@@ -149,4 +156,8 @@ def fetch_and_store_firms(day_range: int = 2) -> int:
 
 
 if __name__ == "__main__":
-    fetch_and_store_firms()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--region-id", type=int, default=None)
+    parser.add_argument("--day-range", type=int, default=2)
+    args = parser.parse_args()
+    fetch_and_store_firms(day_range=args.day_range, region_id=args.region_id)

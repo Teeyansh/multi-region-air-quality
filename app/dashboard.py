@@ -151,9 +151,9 @@ def add_city_to_watchlist(city_name: str, india_only: bool = True) -> tuple[bool
             f"Added '{display_name}' to watchlist, but OpenAQ v3 has 0 active monitors within 25 km right now.",
         )
 
-    fetch_weather_fn()
-    fetch_firms_fn()
-    run_analysis_fn()
+    fetch_weather_fn(region_id=new_region_id)
+    fetch_firms_fn(region_id=new_region_id)
+    run_analysis_fn(region_id=new_region_id)
     return True, f"Added '{display_name}' and ingested {readings_saved} live station reading(s)!"
 
 

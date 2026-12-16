@@ -7,6 +7,8 @@ from sqlalchemy import text
 
 from db import engine, log_pipeline_run
 
+import argparse
+
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 BATCH_SIZE = 15
 
@@ -31,20 +33,31 @@ def fetch_open_meteo_batch(params: dict[str, Any], max_retries: int = 2) -> dict
     return None
 
 
-def fetch_and_store_weather() -> int:
+def fetch_and_store_weather(region_id: int | None = None) -> int:
     started_at = datetime.now(timezone.utc)
 
     try:
-        # 1. Load active stations from PostgreSQL
+        # 1. Load active stations (optionally filtered to one region)
         with engine.connect() as conn:
-            stations = conn.execute(
-                text("""
-                    SELECT station_id, latitude, longitude
-                    FROM stations
-                    WHERE is_active = TRUE
-                    ORDER BY station_id;
-                """)
-            ).mappings().all()
+            if region_id is not None:
+                stations = conn.execute(
+                    text("""
+                        SELECT station_id, latitude, longitude
+                        FROM stations
+                        WHERE is_active = TRUE AND region_id = :rid
+                        ORDER BY station_id;
+                    """),
+                    {"rid": region_id},
+                ).mappings().all()
+            else:
+                stations = conn.execute(
+                    text("""
+                        SELECT station_id, latitude, longitude
+                        FROM stations
+                        WHERE is_active = TRUE
+                        ORDER BY station_id;
+                    """)
+                ).mappings().all()
 
         if not stations:
             raise RuntimeError("No active stations found in DB. Run 01_fetch_openaq.py first.")
@@ -149,4 +162,7 @@ def fetch_and_store_weather() -> int:
 
 
 if __name__ == "__main__":
-    fetch_and_store_weather()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--region-id", type=int, default=None)
+    args = parser.parse_args()
+    fetch_and_store_weather(region_id=args.region_id)

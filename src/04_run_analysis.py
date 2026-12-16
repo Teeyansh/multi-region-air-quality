@@ -1,3 +1,4 @@
+import argparse
 import math
 from datetime import datetime, timezone
 from typing import Any
@@ -20,6 +21,13 @@ PM25_BREAKPOINTS: list[tuple[float, float, int, int]] = [
 ]
 
 
+def clean_num(val: Any, default: float) -> float:
+    """Safely replace None or pandas NaN with a finite float fallback."""
+    if val is None or pd.isna(val):
+        return default
+    return float(val)
+
+
 def pm25_to_aqi(pm25: float | None) -> int | None:
     if pm25 is None or pd.isna(pm25) or pm25 < 0:
         return None
@@ -33,7 +41,7 @@ def degrees_to_compass(deg: float | None) -> str:
     if deg is None or pd.isna(deg):
         return "Variable"
     dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-    idx = round((deg % 360) / 45.0) % 8
+    idx = round((float(deg) % 360) / 45.0) % 8
     return dirs[idx]
 
 
@@ -64,14 +72,23 @@ def assign_region_clusters(region_df: pd.DataFrame) -> pd.Series:
     return temp["_raw"].map(label_map).astype(int)
 
 
-def run_spatial_and_forecast_analysis() -> int:
+def run_spatial_and_forecast_analysis(region_id: int | None = None) -> int:
     started_at = datetime.now(timezone.utc)
     run_at = started_at.replace(minute=0, second=0, microsecond=0)
+
+    station_filter = "AND s.region_id = :rid" if region_id is not None else ""
+    weather_station_filter = (
+        "WHERE station_id IN (SELECT station_id FROM stations WHERE is_active = TRUE AND region_id = :rid)"
+        if region_id is not None
+        else ""
+    )
+    precip_station_filter = "AND station_id IN (SELECT station_id FROM stations WHERE is_active = TRUE AND region_id = :rid)" if region_id is not None else ""
+    query_params: dict[str, Any] = {"rid": region_id} if region_id is not None else {}
 
     try:
         with engine.connect() as conn:
             aq_df = pd.read_sql(
-                text("""
+                text(f"""
                     SELECT DISTINCT ON (s.station_id)
                         s.station_id,
                         COALESCE(s.region_id, 1) AS region_id,
@@ -88,16 +105,18 @@ def run_spatial_and_forecast_analysis() -> int:
                     JOIN air_quality_readings r ON s.station_id = r.station_id
                     WHERE s.is_active = TRUE
                       AND r.recorded_at >= NOW() - INTERVAL '12 hours'
+                      {station_filter}
                     ORDER BY s.station_id, r.recorded_at DESC;
                 """),
                 conn,
+                params=query_params,
             )
 
             if aq_df.empty:
                 raise RuntimeError("No recent air quality readings found. Run 01_fetch_openaq.py first.")
 
             curr_weather_df = pd.read_sql(
-                text("""
+                text(f"""
                     SELECT DISTINCT ON (station_id)
                         station_id,
                         wind_speed_ms,
@@ -106,38 +125,44 @@ def run_spatial_and_forecast_analysis() -> int:
                         temp_c,
                         humidity_pct
                     FROM weather_observations
+                    {weather_station_filter}
                     ORDER BY station_id, ABS(EXTRACT(EPOCH FROM (recorded_at - NOW())));
                 """),
                 conn,
+                params=query_params,
             )
 
             fut_weather_df = pd.read_sql(
-                text("""
+                text(f"""
                     SELECT DISTINCT ON (station_id)
                         station_id,
                         wind_speed_ms AS fut_wind_speed_ms,
                         boundary_layer_height_m AS fut_blh_m
                     FROM weather_observations
+                    {weather_station_filter}
                     ORDER BY station_id, ABS(EXTRACT(EPOCH FROM (recorded_at - (NOW() + INTERVAL '24 hours'))));
                 """),
                 conn,
+                params=query_params,
             )
 
             precip_df = pd.read_sql(
-                text("""
+                text(f"""
                     SELECT
                         station_id,
                         COALESCE(SUM(precipitation_mm), 0) AS precip_next_24h
                     FROM weather_observations
                     WHERE recorded_at > NOW()
                       AND recorded_at <= NOW() + INTERVAL '24 hours'
+                      {precip_station_filter}
                     GROUP BY station_id;
                 """),
                 conn,
+                params=query_params,
             )
 
             station_fires_df = pd.read_sql(
-                text("""
+                text(f"""
                     SELECT
                         s.station_id,
                         COALESCE(f.frp, 5.0) AS frp,
@@ -147,10 +172,12 @@ def run_spatial_and_forecast_analysis() -> int:
                     JOIN fire_detections f
                       ON ST_DWithin(s.geom, f.geom, 400000)
                     WHERE s.is_active = TRUE
+                      {station_filter}
                       AND f.detected_at >= NOW() - INTERVAL '24 hours'
                       AND ST_Distance(s.geom, f.geom) > 50;
                 """),
                 conn,
+                params=query_params,
             )
 
         df = (
@@ -191,14 +218,20 @@ def run_spatial_and_forecast_analysis() -> int:
         records_to_upsert: list[dict[str, Any]] = []
         for row in df.itertuples(index=False):
             curr_pm25 = None if pd.isna(row.pm25) else float(row.pm25)
-            curr_aqi = None if pd.isna(row.cpcb_aqi) else int(row.cpcb_aqi)
+            curr_aqi = None if pd.isna(row.cpcb_aqi) else int(round(float(row.cpcb_aqi)))
 
-            curr_vent = max((row.wind_speed_ms or 2.0) * (row.boundary_layer_height_m or 500.0), 150.0)
-            fut_vent = max((row.fut_wind_speed_ms or 2.0) * (row.fut_blh_m or 500.0), 150.0)
+            curr_wind = clean_num(row.wind_speed_ms, 2.0)
+            curr_blh = clean_num(row.boundary_layer_height_m, 500.0)
+            fut_wind = clean_num(row.fut_wind_speed_ms, 2.0)
+            fut_blh = clean_num(row.fut_blh_m, 500.0)
+            precip_24h = clean_num(row.precip_next_24h, 0.0)
+
+            curr_vent = max(curr_wind * curr_blh, 150.0)
+            fut_vent = max(fut_wind * fut_blh, 150.0)
 
             dispersion_factor = float(np.clip((curr_vent / fut_vent) ** 0.35, 0.72, 1.32))
             fire_boost = 0.35 * min(float(row.upwind_fire_score), 80.0)
-            rain_factor = 0.85 if (row.precip_next_24h or 0.0) >= 1.0 else 1.0
+            rain_factor = 0.85 if precip_24h >= 1.0 else 1.0
 
             if curr_pm25 is not None:
                 pred_pm25 = round(max((curr_pm25 * dispersion_factor + fire_boost) * rain_factor, 5.0), 1)
@@ -276,4 +309,7 @@ def run_spatial_and_forecast_analysis() -> int:
 
 
 if __name__ == "__main__":
-    run_spatial_and_forecast_analysis()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--region-id", type=int, default=None)
+    args = parser.parse_args()
+    run_spatial_and_forecast_analysis(region_id=args.region_id)
