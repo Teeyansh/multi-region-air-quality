@@ -1,6 +1,8 @@
 import argparse
 import math
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -9,13 +11,12 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import StandardScaler
 from sqlalchemy import text
 
-from db import engine, log_pipeline_run
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-try:
-    from utils import compute_sub_index
-except ImportError:
-    from src.utils import compute_sub_index
-
+from db import engine, log_pipeline_run  # noqa: E402
+from utils import compute_sub_index  # noqa: E402
 
 def degrees_to_compass(deg: float | None) -> str:
     if deg is None or pd.isna(deg):
