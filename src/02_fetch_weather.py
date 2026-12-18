@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from db import engine, log_pipeline_run
 
-OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"s
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 BATCH_SIZE = 15
 
 
