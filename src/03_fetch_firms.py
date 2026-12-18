@@ -2,11 +2,13 @@ import argparse
 import csv
 import io
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 import requests
 from dotenv import load_dotenv
+from psycopg2.extras import execute_values
 from sqlalchemy import text
 
 from db import engine, log_pipeline_run
@@ -16,8 +18,8 @@ load_dotenv()
 FIRMS_MAP_KEY = os.getenv("FIRMS_MAP_KEY")
 FIRMS_AREA_URL = "https://firms.modaps.eosdis.nasa.gov/api/area/csv"
 
+# Suomi NPP VIIRS_SNPP_NRT delivery ended on November 2, 2026
 VIIRS_SOURCES = [
-    "VIIRS_SNPP_NRT",
     "VIIRS_NOAA20_NRT",
     "VIIRS_NOAA21_NRT",
 ]
@@ -72,6 +74,31 @@ def get_dynamic_upwind_boxes(region_id: int | None = None) -> list[str]:
     return boxes or ["73.50,27.00,79.50,32.50"]
 
 
+def fetch_firms_csv(session: requests.Session, url: str, max_retries: int = 2) -> str:
+    for attempt in range(max_retries):
+        try:
+            resp = session.get(url, timeout=(30, 45))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if attempt < max_retries - 1:
+                print(
+                    f"NASA FIRMS network error ({type(exc).__name__}); "
+                    f"retrying ({attempt + 1}/{max_retries})..."
+                )
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+
+        if (resp.status_code == 429 or resp.status_code >= 500) and attempt < max_retries - 1:
+            print(f"NASA FIRMS HTTP {resp.status_code}; retrying ({attempt + 1}/{max_retries})...")
+            time.sleep(5 * (attempt + 1))
+            continue
+
+        resp.raise_for_status()
+        return resp.text.strip()
+
+    raise RuntimeError("NASA FIRMS request failed after retries.")
+
+
 def fetch_and_store_firms(day_range: int = 2, region_id: int | None = None) -> int:
     started_at = datetime.now(timezone.utc)
 
@@ -82,65 +109,68 @@ def fetch_and_store_firms(day_range: int = 2, region_id: int | None = None) -> i
         upwind_boxes = get_dynamic_upwind_boxes(region_id=region_id)
         deduped_fires: dict[tuple[float, float, datetime, str], dict[str, Any]] = {}
 
-        for bbox in upwind_boxes:
-            for source in VIIRS_SOURCES:
-                url = f"{FIRMS_AREA_URL}/{FIRMS_MAP_KEY}/{source}/{bbox}/{day_range}"
-                resp = requests.get(url, timeout=45)
-                resp.raise_for_status()
+        with requests.Session() as session:
+            for bbox in upwind_boxes:
+                for source in VIIRS_SOURCES:
+                    url = f"{FIRMS_AREA_URL}/{FIRMS_MAP_KEY}/{source}/{bbox}/{day_range}"
+                    body = fetch_firms_csv(session, url)
 
-                body = resp.text.strip()
-                if not body or body.startswith("Invalid"):
-                    raise RuntimeError(f"NASA FIRMS API error for {source}: {body[:200]}")
+                    if not body or body.startswith("Invalid"):
+                        raise RuntimeError(f"NASA FIRMS API error for {source}: {body[:200]}")
 
-                reader = csv.DictReader(io.StringIO(body))
-                for row in reader:
-                    lat_str = row.get("latitude")
-                    lon_str = row.get("longitude")
-                    acq_date = row.get("acq_date")
-                    acq_time = row.get("acq_time")
-                    if not (lat_str and lon_str and acq_date and acq_time):
-                        continue
+                    reader = csv.DictReader(io.StringIO(body))
+                    for row in reader:
+                        lat_str = row.get("latitude")
+                        lon_str = row.get("longitude")
+                        acq_date = row.get("acq_date")
+                        acq_time = row.get("acq_time")
+                        if not (lat_str and lon_str and acq_date and acq_time):
+                            continue
 
-                    lat = round(float(lat_str), 5)
-                    lon = round(float(lon_str), 5)
-                    detected_at = parse_firms_timestamp(acq_date, acq_time)
-                    frp_val = float(row["frp"]) if row.get("frp") not in (None, "") else None
-                    confidence = (row.get("confidence") or "").strip()
-                    satellite = (row.get("satellite") or source).strip()
+                        lat = round(float(lat_str), 5)
+                        lon = round(float(lon_str), 5)
+                        detected_at = parse_firms_timestamp(acq_date, acq_time)
+                        frp_val = float(row["frp"]) if row.get("frp") not in (None, "") else None
+                        confidence = (row.get("confidence") or "").strip()
+                        satellite = (row.get("satellite") or source).strip()
 
-                    key = (lat, lon, detected_at, satellite)
-                    deduped_fires[key] = {
-                        "detected_at": detected_at,
-                        "latitude": lat,
-                        "longitude": lon,
-                        "frp": frp_val,
-                        "confidence": confidence,
-                        "satellite": satellite,
-                    }
+                        key = (lat, lon, detected_at, satellite)
+                        deduped_fires[key] = {
+                            "detected_at": detected_at,
+                            "latitude": lat,
+                            "longitude": lon,
+                            "frp": frp_val,
+                            "confidence": confidence,
+                            "satellite": satellite,
+                        }
 
         fire_rows = list(deduped_fires.values())
 
         if fire_rows:
-            fire_upsert = text("""
+            fire_upsert_sql = """
                 INSERT INTO fire_detections (
                     detected_at, latitude, longitude, frp, confidence, satellite, geom
                 )
-                VALUES (
-                    :detected_at,
-                    :latitude,
-                    :longitude,
-                    :frp,
-                    :confidence,
-                    :satellite,
-                    CAST(ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326) AS geography)
-                )
+                VALUES %s
                 ON CONFLICT (latitude, longitude, detected_at, satellite) DO UPDATE SET
                     frp = EXCLUDED.frp,
                     confidence = EXCLUDED.confidence;
-            """)
+            """
+            fire_template = (
+                "(%(detected_at)s, %(latitude)s, %(longitude)s, %(frp)s, "
+                "%(confidence)s, %(satellite)s, "
+                "CAST(ST_SetSRID(ST_MakePoint(%(longitude)s, %(latitude)s), 4326) AS geography))"
+            )
 
             with engine.begin() as conn:
-                conn.execute(fire_upsert, fire_rows)
+                with conn.connection.cursor() as cur:
+                    execute_values(
+                        cur,
+                        fire_upsert_sql,
+                        fire_rows,
+                        template=fire_template,
+                        page_size=1000,
+                    )
 
         rows_count = len(fire_rows)
         log_pipeline_run("nasa_firms", "SUCCESS", rows_count, started_at)

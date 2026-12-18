@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import requests
+from psycopg2.extras import execute_values
 from sqlalchemy import text
 
 from db import engine, log_pipeline_run
@@ -159,15 +160,28 @@ def fetch_and_store_weather(region_id: int | None = None) -> int:
             print("Open-Meteo skipped after repeated errors; continuing pipeline.")
             return 0
 
-        weather_upsert = text("""
+        # Deduplicate in memory to avoid duplicate keys inside the same multi-row INSERT
+        deduped_map = {
+            (r["station_id"], r["recorded_at"]): (
+                r["station_id"],
+                r["recorded_at"],
+                r["temp_c"],
+                r["humidity_pct"],
+                r["wind_speed_ms"],
+                r["wind_direction_deg"],
+                r["boundary_layer_height_m"],
+                r["precipitation_mm"],
+            )
+            for r in rows_to_upsert
+        }
+        values = list(deduped_map.values())
+
+        weather_upsert_sql = """
             INSERT INTO weather_observations (
                 station_id, recorded_at, temp_c, humidity_pct,
                 wind_speed_ms, wind_direction_deg, boundary_layer_height_m, precipitation_mm
             )
-            VALUES (
-                :station_id, :recorded_at, :temp_c, :humidity_pct,
-                :wind_speed_ms, :wind_direction_deg, :boundary_layer_height_m, :precipitation_mm
-            )
+            VALUES %s
             ON CONFLICT (station_id, recorded_at) DO UPDATE SET
                 temp_c = EXCLUDED.temp_c,
                 humidity_pct = EXCLUDED.humidity_pct,
@@ -175,12 +189,13 @@ def fetch_and_store_weather(region_id: int | None = None) -> int:
                 wind_direction_deg = EXCLUDED.wind_direction_deg,
                 boundary_layer_height_m = EXCLUDED.boundary_layer_height_m,
                 precipitation_mm = EXCLUDED.precipitation_mm;
-        """)
+        """
 
         with engine.begin() as conn:
-            conn.execute(weather_upsert, rows_to_upsert)
+            with conn.connection.cursor() as cur:
+                execute_values(cur, weather_upsert_sql, values, page_size=1000)
 
-        rows_count = len(rows_to_upsert)
+        rows_count = len(values)
         status = "PARTIAL" if failed_batches else "SUCCESS"
         note = f"{failed_batches}/{len(batches)} batch(es) failed." if failed_batches else None
         log_pipeline_run("open_meteo", status, rows_count, started_at, note)
