@@ -2,12 +2,21 @@
 
 on:
   schedule:
-    - cron: "15 * * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: hourly-air-quality-pipeline
+  cancel-in-progress: false
 
 jobs:
   ingest-and-analyze:
     runs-on: ubuntu-latest
+    timeout-minutes: 75 # Use 75 instead if execute_values batching isn't pushed yet
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
+      FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,13 +30,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run ingestion and spatial/forecast analysis
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
-          FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
-        run: |
-          python src/01_fetch_openaq.py
-          python src/02_fetch_weather.py
-          python src/03_fetch_firms.py
-          python src/04_run_analysis.py
+      - name: 1. Fetch OpenAQ readings
+        run: python src/01_fetch_openaq.py
+
+      - name: 2. Fetch Open-Meteo weather
+        run: python src/02_fetch_weather.py
+
+      - name: 3. Fetch NASA FIRMS active fires
+        run: python src/03_fetch_firms.py
+
+      - name: 4. Run spatial analysis and 24h forecast
+        run: python src/04_run_analysis.py
